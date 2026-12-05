@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>МультиПлан — задачи с нескольких работ в одном месте</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="logo">◧</span> <span id="appName">МультиПлан</span></div>
+    <nav class="topnav">
+      <a href="dashboard.html">Метрики</a>
+      <span id="userEmail" class="muted"></span>
+      <button id="logoutBtn" class="btn ghost small hidden">Выйти</button>
+    </nav>
+  </header>
+
+  <div id="configWarning" class="banner error hidden">
+    Приложение не подключено к базе: заполните SUPABASE_URL и SUPABASE_ANON_KEY в файле config.js.
+  </div>
+  <div id="offlineBanner" class="banner warn hidden">Нет интернета — изменения не сохранятся, пока связь не вернётся.</div>
+
+  <!-- ================= ВХОД ================= -->
+  <main id="authView" class="container narrow hidden">
+    <section class="card">
+      <h1>Все задачи со всех работ — в одной неделе</h1>
+      <p class="muted">Отмечайте, от какой работы задача, и сразу видите перегруженные дни и совпадающие дедлайны.</p>
+      <form id="authForm" novalidate>
+        <label>Почта
+          <input type="email" id="authEmail" autocomplete="email" placeholder="you@example.com">
+        </label>
+        <label>Пароль (минимум 6 символов)
+          <input type="password" id="authPassword" autocomplete="current-password">
+        </label>
+        <p id="authError" class="field-error" role="alert"></p>
+        <div class="row">
+          <button type="submit" class="btn primary" data-mode="login" id="loginBtn">Войти</button>
+          <button type="button" class="btn" id="signupBtn">Зарегистрироваться</button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <!-- ================= ПРИЛОЖЕНИЕ ================= -->
+  <main id="appView" class="container hidden">
+
+    <section class="summary" id="summary"></section>
+
+    <div class="layout">
+      <aside class="side">
+        <!-- Работы -->
+        <section class="card">
+          <h2>Мои работы</h2>
+          <ul id="jobsList" class="jobs"></ul>
+          <form id="jobForm" class="inline-form" novalidate>
+            <input type="text" id="jobName" placeholder="Напр.: Студия, Клиент А" maxlength="40">
+            <input type="color" id="jobColor" value="#4f7cff" title="Цвет работы">
+            <button type="submit" class="btn small" id="jobSubmit">Добавить</button>
+          </form>
+          <p id="jobError" class="field-error" role="alert"></p>
+        </section>
+
+        <!-- Задача -->
+        <section class="card" id="taskCard">
+          <h2 id="taskFormTitle">Новая задача</h2>
+          <form id="taskForm" novalidate>
+            <label>Что сделать
+              <input type="text" id="taskTitle" maxlength="120" placeholder="Напр.: Отчёт по рекламе для клиента">
+            </label>
+            <label>От какой работы
+              <select id="taskJob"></select>
+            </label>
+            <div class="two">
+              <label>Срок сдачи
+                <input type="date" id="taskDeadline">
+              </label>
+              <label>Когда делаю
+                <input type="date" id="taskPlan">
+              </label>
+            </div>
+            <label>Сколько часов займёт
+              <input type="number" id="taskHours" min="0.5" max="24" step="0.5" placeholder="2">
+            </label>
+            <p id="taskError" class="field-error" role="alert"></p>
+            <div class="row">
+              <button type="submit" class="btn primary" id="taskSubmit">Добавить задачу</button>
+              <button type="button" class="btn ghost hidden" id="taskCancel">Отмена</button>
+            </div>
+          </form>
+        </section>
+
+        <section class="card demo-card">
+          <h2>Демо-данные</h2>
+          <p class="muted small">Учебные записи помечаются «демо» и не попадают в метрики.</p>
+          <div class="row">
+            <button class="btn small" id="seedDemo">Заполнить демо</button>
+            <button class="btn small ghost" id="clearDemo">Удалить демо</button>
+          </div>
+        </section>
+      </aside>
+
+      <section class="week-wrap">
+        <div class="week-head">
+          <button class="btn small ghost" id="prevWeek" aria-label="Предыдущая неделя">←</button>
+          <h2 id="weekTitle"></h2>
+          <button class="btn small ghost" id="nextWeek" aria-label="Следующая неделя">→</button>
+          <button class="btn small ghost" id="todayWeek">Сегодня</button>
+        </div>
+        <div id="week" class="week"></div>
+      </section>
+    </div>
+  </main>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
