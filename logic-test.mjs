@@ -10,7 +10,7 @@ const SRC = fileURLToPath(new URL('./app.js', import.meta.url));
 let src = fs.readFileSync(SRC, 'utf8');
 src += `
 ;globalThis.__T = {
-  iso, fromIso, mondayOf, addDays, humanDate, plural, fmtHours, esc,
+  iso, fromIso, mondayOf, addDays, humanDate, plural, fmtHours, esc, cap,
   validateTask, loadOfDay, deadlineJobsOfDay, renderWeek, renderSummary, renderJobs, render,
   setJobs: v => { jobs = v; }, setTasks: v => { tasks = v; },
   setWeek: v => { weekStart = v; }, getWeek: () => weekStart,
@@ -131,6 +131,7 @@ ok('день со 9,5 ч подписан «9,5 ч»', week.includes('9,5 ч'));
 ok('пустой день подписан «свободно»', week.includes('свободно'));
 ok('заголовок недели пн–вс', document.getElementById('weekTitle').textContent.includes('30 ноября') && document.getElementById('weekTitle').textContent.includes('6 декабря'), document.getElementById('weekTitle').textContent);
 ok('выполненная задача помечена классом done', week.includes('class="task done'));
+ok('день недели с большой буквы, месяц со строчной', week.includes('>Среда, 2 декабря<'), (week.match(/day-name">[^<]+/) || [''])[0]);
 T.renderSummary();
 const sum = document.getElementById('summary').innerHTML;
 ok('в сводке 1 перегруженный день', /Перегруженных дней[^<]*<\/span><b>1<\/b>/.test(sum), sum.replace(/\s+/g, ' '));

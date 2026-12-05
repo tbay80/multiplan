@@ -242,7 +242,7 @@ group by client_request_id having count(*) > 1;   -- должно быть пу�
 | `dashboard.html`, `dashboard.js` | панель метрик с объяснением каждой цифры |
 | `config.js` | Project URL и anon key (service_role — никогда) |
 | `schema.sql` | таблицы, RLS, функция `get_metrics` |
-| `logic-test.mjs` | автопроверки логики без браузера и базы: `node logic-test.mjs` (49 проверок) |
+| `logic-test.mjs` | автопроверки логики без браузера и базы: `node logic-test.mjs` (50 проверок) |
 | `TESTS.md` | таблица проверок: сценарий / ожидали / получили / что исправили |
 
 ## 9. Команда и роль ИИ

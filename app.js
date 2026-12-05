@@ -66,6 +66,9 @@ function humanDate(isoStr) {
   return `${d.getDate()} ${MONTHS[d.getMonth()]}`;
 }
 
+/** «понедельник» → «Понедельник» (только первое слово, месяц остаётся строчным). */
+function cap(s) { return s.charAt(0).toUpperCase() + s.slice(1); }
+
 function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -611,7 +614,7 @@ function renderWeek() {
 
     return `<article class="day ${dayIso === todayIso ? 'today' : ''} ${overload ? 'overload' : ''}">
       <div class="day-head">
-        <span class="day-name">${WEEKDAYS[i]}, ${d.getDate()} ${MONTHS[d.getMonth()]}</span>
+        <span class="day-name">${cap(WEEKDAYS[i])}, ${d.getDate()} ${MONTHS[d.getMonth()]}</span>
         <span class="day-hours">${hours ? fmtHours(hours) : 'свободно'}${doneHours ? ` · сделано ${fmtHours(doneHours)}` : ''}</span>
       </div>
       ${tags ? `<div class="tags">${tags}</div>` : ''}
