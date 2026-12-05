@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>МультиПлан — панель метрик</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="logo">◧</span> МультиПлан — метрики</div>
+    <nav class="topnav">
+      <a href="index.html">← К приложению</a>
+    </nav>
+  </header>
+
+  <div id="configWarning" class="banner error hidden">
+    Панель не подключена к базе: заполните SUPABASE_URL и SUPABASE_ANON_KEY в файле config.js.
+  </div>
+  <div id="loadError" class="banner error hidden"></div>
+
+  <main class="container">
+    <section class="card">
+      <h1>Что происходит в приложении</h1>
+      <p class="muted">Только агрегаты по всем пользователям: личные задачи и почты сюда не попадают
+        (функция <code>get_metrics</code> в базе возвращает одни числа).</p>
+      <div class="row">
+        <label class="switch">
+          <input type="checkbox" id="includeDemo">
+          Показывать вместе с учебными (демо) записями
+        </label>
+        <button class="btn small" id="refreshBtn">Обновить</button>
+        <span class="muted small" id="generatedAt"></span>
+      </div>
+      <p class="muted small" id="demoNote">Сейчас учебные записи (<span class="tag demo">демо</span>) исключены —
+        это фактические данные.</p>
+    </section>
+
+    <section id="metrics" class="metrics"></section>
+
+    <section class="card">
+      <h2>Все события по названиям</h2>
+      <p class="muted small">Каждое действие в приложении пишется в таблицу <code>events</code>.
+        Если событие не удалось отправить (нет связи), оно ждёт в localStorage и досылается позже.</p>
+      <table class="events"><thead><tr><th>Событие</th><th>Сколько раз</th><th>Что значит</th></tr></thead>
+        <tbody id="eventsBody"></tbody></table>
+    </section>
+
+    <section class="card">
+      <h2>Как сверить метрики вручную</h2>
+      <p class="muted small">SQL-запросы для проверки каждой цифры по исходным записям — в файле
+        <code>README.md</code>, раздел «Ручная сверка метрик». Запускать в Supabase → SQL Editor.</p>
+    </section>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="config.js"></script>
+  <script src="dashboard.js"></script>
+</body>
+</html>
