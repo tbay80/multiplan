@@ -72,6 +72,19 @@ create policy "events: read own" on public.events
   for select using (user_id = auth.uid());
 
 -- ---------------------------------------------------------------------
+-- Права на сами таблицы (GRANT) — это уровень ниже, чем RLS.
+-- RLS решает, КАКИЕ СТРОКИ видно; GRANT решает, можно ли вообще трогать таблицу.
+-- Без этих строк даже залогиненный пользователь получает
+-- "permission denied for table tasks". Роль anon к таблицам не допускаем
+-- совсем: панели метрик хватает функции get_metrics ниже.
+-- ---------------------------------------------------------------------
+grant usage on schema public to anon, authenticated;
+
+grant select, insert, update, delete on public.jobs   to authenticated;
+grant select, insert, update, delete on public.tasks  to authenticated;
+grant select, insert                 on public.events to authenticated;
+
+-- ---------------------------------------------------------------------
 -- Панель метрик: агрегаты по всем пользователям, без личных данных.
 -- Доступна по ссылке без входа (только числа).
 -- ---------------------------------------------------------------------
