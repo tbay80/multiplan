@@ -1,0 +1,119 @@
+-- =====================================================================
+-- МультиПлан — схема базы данных (Supabase / PostgreSQL)
+-- Как применить: Supabase → SQL Editor → New query → вставить весь файл → Run
+-- Скрипт можно запускать повторно: он ничего не ломает.
+-- =====================================================================
+
+-- 1. Работы пользователя (работодатели / клиенты)
+create table if not exists public.jobs (
+  id          uuid primary key default gen_random_uuid(),
+  user_id     uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  name        text not null check (char_length(trim(name)) between 1 and 40),
+  color       text not null default '#4f7cff',
+  is_demo     boolean not null default false,          -- учебная (демо) запись
+  created_at  timestamptz not null default now()
+);
+
+-- 2. Задачи
+create table if not exists public.tasks (
+  id                 uuid primary key default gen_random_uuid(),
+  user_id            uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  job_id             uuid not null references public.jobs(id) on delete cascade,
+  title              text not null check (char_length(trim(title)) between 1 and 120),
+  deadline           date not null,                      -- срок сдачи
+  plan_date          date not null,                      -- в какой день делаю
+  hours              numeric(4,1) not null check (hours > 0 and hours <= 24),
+  done               boolean not null default false,
+  is_demo            boolean not null default false,     -- учебная (демо) запись
+  client_request_id  uuid unique,                        -- защита от двойного нажатия
+  created_at         timestamptz not null default now(),
+  constraint plan_before_deadline check (plan_date <= deadline)
+);
+
+-- 3. События (для панели метрик)
+create table if not exists public.events (
+  id          bigint generated always as identity primary key,
+  user_id     uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  name        text not null,                             -- session_start, task_created, ...
+  props       jsonb not null default '{}'::jsonb,
+  is_demo     boolean not null default false,
+  created_at  timestamptz not null default now()
+);
+
+create index if not exists tasks_user_plan_idx on public.tasks (user_id, plan_date);
+create index if not exists events_name_idx     on public.events (name, created_at);
+
+-- ---------------------------------------------------------------------
+-- Права доступа (Row Level Security): каждый видит и меняет только своё
+-- ---------------------------------------------------------------------
+alter table public.jobs   enable row level security;
+alter table public.tasks  enable row level security;
+alter table public.events enable row level security;
+
+drop policy if exists "jobs: own rows"   on public.jobs;
+drop policy if exists "tasks: own rows"  on public.tasks;
+drop policy if exists "events: insert own" on public.events;
+drop policy if exists "events: read own"   on public.events;
+
+create policy "jobs: own rows" on public.jobs
+  for all using (user_id = auth.uid()) with check (user_id = auth.uid());
+
+-- задачу можно привязать только к СВОЕЙ работе
+create policy "tasks: own rows" on public.tasks
+  for all using (user_id = auth.uid())
+  with check (
+    user_id = auth.uid()
+    and exists (select 1 from public.jobs j where j.id = job_id and j.user_id = auth.uid())
+  );
+
+create policy "events: insert own" on public.events
+  for insert with check (user_id = auth.uid());
+create policy "events: read own" on public.events
+  for select using (user_id = auth.uid());
+
+-- ---------------------------------------------------------------------
+-- Панель метрик: агрегаты по всем пользователям, без личных данных.
+-- Доступна по ссылке без входа (только числа).
+-- ---------------------------------------------------------------------
+create or replace function public.get_metrics(include_demo boolean default false)
+returns jsonb
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  with t as (select * from tasks  where include_demo or not is_demo),
+       e as (select * from events where include_demo or not is_demo),
+       day_load as (
+         select user_id, plan_date, sum(hours) as h
+         from t where not done group by user_id, plan_date
+       ),
+       conflicts as (
+         select user_id, deadline
+         from t where not done
+         group by user_id, deadline
+         having count(distinct job_id) >= 2
+       )
+  select jsonb_build_object(
+    'users_total',        (select count(distinct user_id) from e),
+    'active_users_7d',    (select count(distinct user_id) from e
+                             where name = 'session_start' and created_at > now() - interval '7 days'),
+    'tasks_created',      (select count(*) from e where name = 'task_created'),
+    'tasks_in_db',        (select count(*) from t),
+    'tasks_done',         (select count(*) from t where done),
+    'done_rate',          (select round(100.0 * count(*) filter (where done) / nullif(count(*), 0), 1) from t),
+    'overloaded_days',    (select count(*) from day_load where h > 8),
+    'deadline_conflicts', (select count(*) from conflicts),
+    'validation_errors',  (select count(*) from e where name = 'validation_error'),
+    'save_failures',      (select count(*) from e where name = 'save_failed'),
+    'error_rate',         (select round(100.0 * count(*) filter (where name = 'validation_error')
+                                   / nullif(count(*) filter (where name in ('validation_error','task_created')), 0), 1)
+                           from e),
+    'events_by_name',     (select coalesce(jsonb_object_agg(name, c), '{}'::jsonb)
+                           from (select name, count(*) c from e group by name) x),
+    'generated_at',       now()
+  );
+$$;
+
+revoke all on function public.get_metrics(boolean) from public;
+grant execute on function public.get_metrics(boolean) to anon, authenticated;
