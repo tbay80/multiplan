@@ -46,7 +46,8 @@ const METRICS = [
     label: 'Перегруженных дней',
     measures: 'Главная проблема из идеи: день, в который человек запланировал больше, чем влезает.',
     how: 'Складываем часы невыполненных задач по каждой паре (пользователь, день работы) и считаем дни, где сумма > 8 ч.',
-    source: 'tasks (plan_date, hours, done). Порог 8 ч — DAY_LIMIT_HOURS в config.js.',
+    source: 'tasks (plan_date, hours, done). Порог 8 ч записан в функции get_metrics; в приложении тот же '
+      + 'порог задаёт DAY_LIMIT_HOURS в config.js — если меняете один, меняйте и другой.',
   },
   {
     key: 'deadline_conflicts',
@@ -80,6 +81,7 @@ const EVENT_NAMES = {
   task_created: 'добавлена задача',
   task_updated: 'задача изменена (например, перенесена на другой день)',
   task_done: 'задача отмечена выполненной',
+  task_moved: 'задачу перенесли кнопкой из подсказки при перегрузе или из «Не сделано»',
   task_deleted: 'задача удалена',
   validation_error: 'форма показала ошибку ввода',
   save_failed: 'не удалось сохранить',
@@ -88,6 +90,14 @@ const EVENT_NAMES = {
 };
 
 let sb = null;
+
+/** Экранирование HTML. Названия событий пишут сами пользователи (insert в events открыт
+    каждому вошедшему), а панель публичная — без этого чужой «<script>» выполнился бы
+    у любого, кто открыл ссылку. */
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, (c) =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
 
 function fmt(value, suffix = '') {
   if (value === null || value === undefined) return '—';
@@ -98,7 +108,7 @@ function renderMetrics(data) {
   $('metrics').innerHTML = METRICS.map((m) => `
     <article class="metric">
       <div class="label">${m.label}</div>
-      <div class="value">${fmt(data[m.key], m.suffix || '')}</div>
+      <div class="value">${esc(fmt(data[m.key], m.suffix || ''))}</div>
       <dl>
         <dt>Что измеряет</dt><dd>${m.measures}</dd>
         <dt>Как считается</dt><dd>${m.how}</dd>
@@ -109,8 +119,8 @@ function renderMetrics(data) {
   const byName = data.events_by_name || {};
   const rows = Object.keys(byName).sort((a, b) => byName[b] - byName[a]);
   $('eventsBody').innerHTML = rows.length
-    ? rows.map((name) => `<tr><td><code>${name}</code></td><td>${byName[name]}</td>
-        <td class="muted">${EVENT_NAMES[name] || ''}</td></tr>`).join('')
+    ? rows.map((name) => `<tr><td><code>${esc(name)}</code></td><td>${Number(byName[name]) || 0}</td>
+        <td class="muted">${esc(EVENT_NAMES[name] || '')}</td></tr>`).join('')
     : '<tr><td colspan="3" class="muted">Событий пока нет.</td></tr>';
 
   if (data.generated_at) {

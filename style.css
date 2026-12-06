@@ -56,7 +56,7 @@ h3 { font-size: 14px; margin: 0 0 6px; }
 .topnav a:hover { text-decoration: underline; }
 
 /* ----------------------------- Контейнеры ----------------------------- */
-.container { max-width: 1180px; margin: 0 auto; padding: 16px; }
+.container { max-width: 1440px; margin: 0 auto; padding: 16px; }
 .container.narrow { max-width: 460px; padding-top: 32px; }
 
 .card {
@@ -68,7 +68,7 @@ h3 { font-size: 14px; margin: 0 0 6px; }
   margin-bottom: 16px;
 }
 
-.layout { display: grid; grid-template-columns: 340px 1fr; gap: 16px; align-items: start; }
+.layout { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 16px; align-items: start; }
 .side { min-width: 0; }
 .week-wrap { min-width: 0; }
 
@@ -96,6 +96,7 @@ input[type="date"], input[type="number"], select {
   border-radius: 9px;
   appearance: none;
   min-height: 40px;
+  min-width: 0;                 /* поле даты иначе не сжимается и вылезает за карточку */
 }
 input:focus, select:focus, button:focus-visible {
   outline: 2px solid var(--accent);
@@ -108,7 +109,7 @@ input[type="color"] {
 }
 input[aria-invalid="true"] { border-color: var(--danger); background: #fffafb; }
 
-.two { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
 .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .inline-form { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
 .inline-form input[type="text"] { margin-top: 0; }
@@ -198,6 +199,7 @@ input[aria-invalid="true"] { border-color: var(--danger); background: #fffafb; }
 .tag.conflict { background: var(--danger-bg); color: var(--danger); border-color: #f3c6ce; }
 .tag.demo     { background: #eef1f6; color: var(--muted); border-color: var(--line); }
 .tag.deadline { background: #eef3ff; color: var(--accent-dark); border-color: #d2ddfb; }
+.tag.late     { background: var(--danger-bg); color: var(--danger); border-color: #f3c6ce; }
 
 .tasks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 
@@ -210,11 +212,41 @@ input[aria-invalid="true"] { border-color: var(--danger); background: #fffafb; }
 }
 .task.done { opacity: .62; }
 .task.done .task-title { text-decoration: line-through; }
-.task-title { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
-.task-job { font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.task.editing { border-color: var(--accent); box-shadow: 0 0 0 2px #dbe5ff; }
+/* переносим по слогам, а не посреди слога: «смонти-|ровать», а не «смонтир|овать» */
+.task-title { font-size: 13px; font-weight: 600; overflow-wrap: break-word; hyphens: auto; }
+.task-job { font-size: 11px; color: var(--muted); overflow-wrap: break-word; hyphens: auto; }
 .task-meta { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.task-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 .task-actions { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 6px; }
 .task-actions .btn { padding: 3px 7px; min-height: 28px; font-size: 12px; }
+.task-actions .btn.icon { min-width: 30px; }
+.btn.icon.ok { color: var(--ok); border-color: #bfe3cf; }
+.lbl { display: none; }              /* подписи к значкам — только на узких экранах, см. ниже */
+
+/* полоска загрузки дня */
+.load { height: 4px; background: #eceff4; border-radius: 999px; overflow: hidden; }
+.load span { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
+.load.over span { background: var(--warn); }
+
+/* «Сдать в этот день» при конфликте и подсказка при перегрузе */
+.due, .hint { font-size: 11.5px; line-height: 1.4; border-radius: 8px; padding: 6px 7px; }
+.due { background: var(--danger-bg); border: 1px solid #f3c6ce; }
+.due ul { list-style: none; margin: 3px 0 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.due .dot { display: inline-block; width: 8px; height: 8px; margin-right: 4px; vertical-align: 1px; }
+.hint { background: var(--warn-bg); border: 1px solid #f0dcb4; overflow-wrap: break-word; hyphens: auto; }
+.hint .btn { display: block; margin-top: 6px; min-height: 28px; padding: 3px 8px; font-size: 12px; }
+
+.day.past .day-head { opacity: .65; }
+.day .tag { white-space: normal; }
+
+/* блок «Не сделано в прошлые дни» */
+.backlog { background: #fffdf7; border-color: #f0dcb4; }
+.backlog h2 { margin-bottom: 4px; }
+.backlog p { margin: 0 0 8px; }
+.backlog-list { list-style: none; margin: 0; padding: 0;
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 8px; }
+.backlog-list .task-meta { font-size: 12px; }
 
 .confirm {
   margin-top: 6px; padding: 6px;
@@ -255,22 +287,45 @@ table.events { border-collapse: collapse; width: 100%; font-size: 13px; }
 table.events th, table.events td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); }
 
 /* ===================================================================
-   Узкие экраны: неделя становится вертикальным списком (375px и меньше)
+   Адаптив.
+   ≥1280px: работы и форма слева, неделя справа в 7 колонок.
+   <1280px: «Мои работы» и «Новая задача» рядом сверху, неделя на всю ширину,
+            демо — в самом низу (это учебная кнопка, а не главное действие).
+   <900px:  неделя в 2 колонки, у значков на кнопках появляются подписи.
+   <640px:  всё в одну колонку, неделя — вертикальный список дней (375px).
    =================================================================== */
+@media (max-width: 1279px) {
+  .layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .side { display: contents; }               /* карточки становятся ячейками общей сетки */
+  .side > .card { margin-bottom: 0; }
+  .week-wrap { grid-column: 1 / -1; order: 3; }
+  .demo-card { grid-column: 1 / -1; order: 4; }
+}
+
 @media (max-width: 900px) {
-  .layout { grid-template-columns: 1fr; }
-  .week { grid-template-columns: repeat(2, 1fr); }
+  .week { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .lbl { display: inline; }
+  .task-title { font-size: 14px; }
+  .task-job, .task-meta { font-size: 12px; }
+  .due, .hint { font-size: 12.5px; }
 }
 
 @media (max-width: 640px) {
   .container { padding: 12px; }
   .card { padding: 14px; }
-  .week { grid-template-columns: 1fr; }     /* вертикальный список дней */
+  .layout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .week { grid-template-columns: minmax(0, 1fr); }     /* вертикальный список дней */
   .day { min-height: 0; }
   .day-head { flex-direction: row; align-items: baseline; gap: 8px; flex-wrap: wrap; }
   .day-name { font-size: 14px; }
-  .summary .stat { flex: 1 1 100%; }
+  .summary { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
+  .summary .stat { padding: 8px 12px; }
+  .summary .stat b { font-size: 20px; }
   .week-head h2 { order: -1; flex: 1 1 100%; min-width: 0; }
   .topbar { padding: 10px 12px; }
+  .topnav { gap: 8px; }
+  #userEmail { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .btn { padding: 8px 12px; }
+  .task-actions .btn { min-height: 34px; padding: 4px 10px; font-size: 13px; }
+  .hint .btn { min-height: 34px; display: inline-block; }
 }

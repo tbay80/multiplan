@@ -26,6 +26,8 @@ let tasks = [];         // все задачи пользователя
 let weekStart = null;   // понедельник показываемой недели
 let editingId = null;   // id задачи, которую редактируем (или null)
 let pendingDelete = null; // id задачи/работы, для которой показано подтверждение
+const busy = new Set();   // id задач/работ, по которым уже идёт запрос (второй клик игнорируем)
+let pendingRequest = null; // { key, id } — client_request_id для текущего содержимого формы
 
 const $ = (id) => document.getElementById(id);
 
@@ -64,6 +66,38 @@ function mondayOf(d) {
 function humanDate(isoStr) {
   const d = fromIso(isoStr);
   return `${d.getDate()} ${MONTHS[d.getMonth()]}`;
+}
+
+const WEEKDAYS_SHORT = ['пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс'];
+const MONTHS_SHORT = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн',
+  'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+
+/** "2026-12-08" → "вт, 8 дек" — коротко, для узких колонок недели. */
+function shortDate(isoStr) {
+  const d = fromIso(isoStr);
+  return `${WEEKDAYS_SHORT[(d.getDay() + 6) % 7]}, ${d.getDate()} ${MONTHS_SHORT[d.getMonth()]}`;
+}
+
+/** Сколько дней от a до b. Округляем: при переводе часов в сутках бывает 23 или 25 часов. */
+function daysBetween(a, b) {
+  return Math.round((fromIso(b) - fromIso(a)) / 86400000);
+}
+
+const maxIso = (a, b) => (a > b ? a : b);
+const minIso = (a, b) => (a < b ? a : b);
+
+/**
+ * Новый client_request_id. crypto.randomUUID есть не везде (например, iOS до 15.4),
+ * а колонка в базе типа uuid — поэтому запасной вариант тоже настоящий UUID v4,
+ * а не «время-случайное число» (такое база отклонила бы, и задача не сохранилась бы).
+ */
+function newRequestId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
 /** «понедельник» → «Понедельник» (только первое слово, месяц остаётся строчным). */
@@ -119,34 +153,47 @@ function writeQueue(list) {
 }
 
 /**
- * Записать событие. Если отправка не удалась (нет сети, сбой) —
- * событие кладётся в очередь в localStorage и досылается позже.
+ * Записать событие. Интерфейс его НЕ ждёт: аналитика не должна тормозить кнопки.
+ * Если отправка не удалась (нет сети, сбой) — событие кладётся в очередь в localStorage
+ * вместе с моментом, когда оно случилось, и досылается позже.
  */
 async function logEvent(name, props = {}, isDemo = false) {
   const row = { name, props, is_demo: isDemo };
-  if (!sb || !user || !navigator.onLine) {
-    writeQueue(readQueue().concat([row]));
-    return;
-  }
+  const queueIt = () => writeQueue(readQueue().concat([{
+    ...row, user_id: user ? user.id : null, created_at: new Date().toISOString(),
+  }]));
+  if (!sb || !user || !navigator.onLine) { queueIt(); return; }
   try {
     const { error } = await sb.from('events').insert({ ...row, user_id: user.id });
     if (error) throw error;
   } catch {
-    writeQueue(readQueue().concat([row]));
+    queueIt();
   }
 }
 
-/** Дослать всё, что лежит в очереди. */
+/**
+ * Дослать очередь. Событие уходит только от имени того аккаунта, при котором случилось:
+ * если на этом устройстве вышли и вошли под другим, чужие события ждут своего владельца.
+ * (Раньше они подписывались текущим аккаунтом — и статистика одного человека
+ * приписывалась другому.)
+ */
 async function flushQueue() {
+  if (!sb || !user || !navigator.onLine) return;
   const queue = readQueue();
-  if (!queue.length || !sb || !user || !navigator.onLine) return;
-  writeQueue([]); // забираем партию; при неудаче вернём обратно
+  const mine = queue.filter((e) => !e.user_id || e.user_id === user.id);
+  if (!mine.length) return;
+  writeQueue(queue.filter((e) => !mine.includes(e)));   // забираем партию; при неудаче вернём
   try {
-    const { error } = await sb.from('events')
-      .insert(queue.map((e) => ({ ...e, user_id: user.id })));
+    const { error } = await sb.from('events').insert(mine.map((e) => ({
+      name: e.name,
+      props: e.props || {},
+      is_demo: !!e.is_demo,
+      user_id: user.id,
+      created_at: e.created_at || new Date().toISOString(),   // когда событие случилось, а не когда дошло
+    })));
     if (error) throw error;
   } catch {
-    writeQueue(queue.concat(readQueue()));
+    writeQueue(mine.concat(readQueue()));
   }
 }
 
@@ -163,6 +210,8 @@ function authErrorText(error) {
   const m = String(error && error.message || '').toLowerCase();
   if (!navigator.onLine || m.includes('failed to fetch') || m.includes('network'))
     return 'Нет интернета. Проверьте связь и попробуйте снова.';
+  if (m.includes('rate limit') || m.includes('too many'))
+    return 'Слишком много попыток подряд. Подождите минуту и попробуйте снова.';
   if (m.includes('invalid login')) return 'Неверная почта или пароль.';
   if (m.includes('already registered') || m.includes('already been registered'))
     return 'Такая почта уже зарегистрирована — нажмите «Войти».';
@@ -217,14 +266,17 @@ async function doAuth(mode) {
 }
 
 async function onSignedIn(session) {
+  // Supabase сообщает о готовой сессии дважды: событием INITIAL_SESSION и ответом getSession().
+  // Без этой проверки при каждом открытии писалось два session_start, а данные грузились дважды.
+  if (user && user.id === session.user.id) return;
   user = session.user;
   $('userEmail').textContent = user.email || '';
   $('logoutBtn').classList.remove('hidden');
   $('authView').classList.add('hidden');
   $('appView').classList.remove('hidden');
   weekStart = mondayOf(new Date());
-  await logEvent('session_start');
-  await flushQueue();
+  logEvent('session_start');
+  flushQueue();
   await loadAll();
 }
 
@@ -232,6 +284,10 @@ function onSignedOut() {
   user = null;
   jobs = [];
   tasks = [];
+  editingId = null;
+  pendingDelete = null;
+  pendingRequest = null;
+  $('taskForm').reset();         // следующий, кто войдёт на этом устройстве, не увидит чужой черновик
   $('userEmail').textContent = '';
   $('logoutBtn').classList.add('hidden');
   $('appView').classList.add('hidden');
@@ -251,7 +307,9 @@ async function loadAll() {
     if (tasksRes.error) throw tasksRes.error;
     jobs = jobsRes.data || [];
     tasks = tasksRes.data || [];
-    render();
+    // задачу, которую редактировали, могли удалить (например, вместе с демо) — выходим из правки
+    if (editingId && !tasks.some((t) => t.id === editingId)) resetTaskForm();
+    else render();
   } catch (error) {
     toast(navigator.onLine
       ? 'Не удалось загрузить данные. Обновите страницу.'
@@ -261,6 +319,8 @@ async function loadAll() {
 }
 
 function jobById(id) { return jobs.find((j) => j.id === id) || null; }
+function jobName(job) { return job ? job.name : 'работа удалена'; }
+function jobColor(job) { return job ? job.color : '#9aa3b2'; }
 
 /* ============================ 5. Работы ============================ */
 
@@ -278,7 +338,8 @@ function renderJobs() {
         <span class="dot" style="background:${esc(j.color)}"></span>
         <span class="name">${esc(j.name)}${j.is_demo ? ' <span class="tag demo">демо</span>' : ''}</span>
         <span class="muted small">${count} ${plural(count, 'задача', 'задачи', 'задач')}</span>
-        <button class="btn small ghost danger" data-del-job="${j.id}" title="Удалить работу">✕</button>
+        <button class="btn small ghost danger" data-del-job="${j.id}" title="Удалить работу"
+                aria-label="Удалить работу ${esc(j.name)}">✕</button>
       </li>
       ${confirming ? `<li class="confirm">
         Удалить работу «${esc(j.name)}»? Вместе с ней удалятся её задачи (${count}).
@@ -325,12 +386,13 @@ async function addJob(event) {
     if (error) throw error;
     jobs.push(data);
     $('jobName').value = '';                  // очищаем только после успеха
-    await logEvent('job_created', { job_id: data.id });
+    logEvent('job_created', { job_id: data.id });
     toast('Работа добавлена', 'ok');
     render();
+    $('taskJob').value = data.id;             // новую работу сразу выбираем в форме задачи
   } catch (error) {
     showError('jobError', 'Не удалось сохранить работу. Проверьте связь и попробуйте снова.');
-    await logEvent('save_failed', { what: 'job', message: String(error.message || error) });
+    logEvent('save_failed', { what: 'job', message: String(error.message || error) });
   } finally {
     btn.disabled = false;
     btn.textContent = label;
@@ -338,6 +400,8 @@ async function addJob(event) {
 }
 
 async function deleteJob(id) {
+  if (busy.has(id)) return;                   // «Да, удалить» нажали дважды
+  busy.add(id);
   const job = jobById(id);
   try {
     const { error } = await sb.from('jobs').delete().eq('id', id);
@@ -345,12 +409,15 @@ async function deleteJob(id) {
     jobs = jobs.filter((j) => j.id !== id);
     tasks = tasks.filter((t) => t.job_id !== id);
     pendingDelete = null;
-    await logEvent('job_deleted', { job_id: id }, !!(job && job.is_demo));
+    logEvent('job_deleted', { job_id: id }, !!(job && job.is_demo));
     toast('Работа удалена', 'ok');
-    render();
+    if (editingId && !tasks.some((t) => t.id === editingId)) resetTaskForm();
+    else render();
   } catch (error) {
     toast('Не удалось удалить работу.', 'err');
-    await logEvent('save_failed', { what: 'job_delete', message: String(error.message || error) });
+    logEvent('save_failed', { what: 'job_delete', message: String(error.message || error) });
+  } finally {
+    busy.delete(id);
   }
 }
 
@@ -415,24 +482,41 @@ function validateTask(form) {
 }
 
 function resetTaskForm() {
+  const keepJob = $('taskJob').value;   // следующую задачу чаще всего добавляют к той же работе
   editingId = null;
+  pendingRequest = null;
   $('taskForm').reset();
+  $('taskJob').value = keepJob;
   $('taskFormTitle').textContent = 'Новая задача';
   $('taskSubmit').textContent = 'Добавить задачу';
   $('taskCancel').classList.add('hidden');
   clearErrors($('taskForm'), 'taskError');
   prefillDates();
-  renderJobs();
+  render();                              // снимает подсветку «редактируется» с карточки
 }
 
 function prefillDates() {
   const today = iso(new Date());
   if (!$('taskPlan').value) $('taskPlan').value = today;
   if (!$('taskDeadline').value) $('taskDeadline').value = today;
+  syncPlanMax();
+}
+
+/** В календаре «Когда делаю» дни после срока сдачи становятся недоступны. */
+function syncPlanMax() {
+  $('taskPlan').max = $('taskDeadline').value || '';
+}
+
+/** После сохранения курсор снова в «Что сделать» — удобно добавлять задачи подряд.
+    На телефоне не делаем: всплывёт клавиатура и закроет неделю. */
+function focusTitle() {
+  if (window.matchMedia && window.matchMedia('(min-width: 901px)').matches) $('taskTitle').focus();
 }
 
 async function submitTask(event) {
   event.preventDefault();
+  const btn = $('taskSubmit');
+  if (btn.disabled) return;                      // идёт сохранение — второй клик игнорируем
   clearErrors($('taskForm'), 'taskError');
 
   const row = validateTask(readTaskForm());
@@ -444,49 +528,52 @@ async function submitTask(event) {
     return;
   }
 
-  const btn = $('taskSubmit');
-  if (btn.disabled) return;                      // второй клик по заблокированной кнопке
   btn.disabled = true;                           // защита от двойного нажатия №1
-  const label = btn.textContent;
   btn.textContent = 'Сохраняем…';
+  const wasEditing = editingId;
 
   try {
     if (editingId) {
       const { data, error } = await sb.from('tasks').update(row).eq('id', editingId).select().single();
       if (error) throw error;
       tasks = tasks.map((t) => (t.id === data.id ? data : t));
-      await logEvent('task_updated', { task_id: data.id }, !!data.is_demo);
+      logEvent('task_updated', { task_id: data.id }, !!data.is_demo);
       toast('Задача обновлена', 'ok');
     } else {
-      // защита от двойного нажатия №2: уникальный client_request_id —
-      // если запрос всё же уйдёт дважды, база отклонит дубль.
-      const requestId = (crypto.randomUUID && crypto.randomUUID())
-        || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      // Защита от повтора №2. id запроса привязан к содержимому формы и живёт до успеха.
+      // Если ответ потерялся (задача в базе уже есть, а мы увидели ошибку сети)
+      // и человек жмёт ещё раз, уйдёт ТОТ ЖЕ id — база отклонит дубль (код 23505).
+      // Раньше id был новым на каждое нажатие, и такой повтор создавал вторую задачу.
+      const key = JSON.stringify(row);
+      if (!pendingRequest || pendingRequest.key !== key) pendingRequest = { key, id: newRequestId() };
       const { data, error } = await sb.from('tasks')
-        .insert({ ...row, user_id: user.id, client_request_id: requestId })
+        .insert({ ...row, user_id: user.id, client_request_id: pendingRequest.id })
         .select().single();
       if (error) {
         if (error.code === '23505' || String(error.message).includes('client_request_id')) {
-          toast('Задача уже сохранена', 'ok');          // дубль отклонён базой
+          toast('Эта задача уже сохранена — повтор не создал дубль', 'ok');
+          weekStart = mondayOf(fromIso(row.plan_date));
+          resetTaskForm();
           await loadAll();
           return;
         }
         throw error;
       }
       tasks.push(data);
-      await logEvent('task_created', { task_id: data.id, hours: row.hours });
+      logEvent('task_created', { task_id: data.id, hours: row.hours });
       toast('Задача сохранена', 'ok');
     }
-    resetTaskForm();
     weekStart = mondayOf(fromIso(row.plan_date));   // показываем неделю, куда попала задача
-    render();
+    resetTaskForm();
+    focusTitle();
   } catch (error) {
     showError('taskError', 'Не удалось сохранить. Данные остались в форме — попробуйте ещё раз.');
-    await logEvent('save_failed', { what: editingId ? 'task_update' : 'task_create',
+    logEvent('save_failed', { what: wasEditing ? 'task_update' : 'task_create',
       message: String(error.message || error) });
   } finally {
     btn.disabled = false;
-    btn.textContent = label;
+    // подпись — по текущему режиму формы: после сохранения правки она снова «Добавить задачу»
+    btn.textContent = editingId ? 'Сохранить изменения' : 'Добавить задачу';
   }
 }
 
@@ -495,11 +582,13 @@ function startEdit(id) {
   if (!task) return;
   editingId = id;
   pendingDelete = null;
+  pendingRequest = null;
   $('taskTitle').value = task.title;
   $('taskJob').value = task.job_id;
   $('taskDeadline').value = task.deadline;
   $('taskPlan').value = task.plan_date;
   $('taskHours').value = task.hours;
+  syncPlanMax();
   $('taskFormTitle').textContent = 'Изменить задачу';
   $('taskSubmit').textContent = 'Сохранить изменения';
   $('taskCancel').classList.remove('hidden');
@@ -510,34 +599,62 @@ function startEdit(id) {
 
 async function toggleDone(id) {
   const task = tasks.find((t) => t.id === id);
-  if (!task) return;
+  if (!task || busy.has(id)) return;             // двойной клик не пишет task_done дважды
+  busy.add(id);
   const next = !task.done;
   try {
     const { data, error } = await sb.from('tasks').update({ done: next }).eq('id', id).select().single();
     if (error) throw error;
     tasks = tasks.map((t) => (t.id === id ? data : t));
-    await logEvent(next ? 'task_done' : 'task_updated', { task_id: id, done: next }, !!task.is_demo);
+    logEvent(next ? 'task_done' : 'task_updated', { task_id: id, done: next }, !!task.is_demo);
     render();
   } catch (error) {
     toast('Не удалось отметить задачу. Проверьте связь.', 'err');
-    await logEvent('save_failed', { what: 'task_done', message: String(error.message || error) });
+    logEvent('save_failed', { what: 'task_done', message: String(error.message || error) });
+  } finally {
+    busy.delete(id);
+  }
+}
+
+/** Перенести задачу на другой день (из подсказки при перегрузе или из «Не сделано»). */
+async function moveTask(id, to, reason) {
+  const task = tasks.find((t) => t.id === id);
+  if (!task || busy.has(id)) return;
+  if (!navigator.onLine) { toast('Нет интернета — перенести не получится.', 'err'); return; }
+  busy.add(id);
+  try {
+    const { data, error } = await sb.from('tasks').update({ plan_date: to }).eq('id', id).select().single();
+    if (error) throw error;
+    tasks = tasks.map((t) => (t.id === id ? data : t));
+    logEvent('task_moved', { task_id: id, from: task.plan_date, to, reason }, !!task.is_demo);
+    toast(`Задача «${task.title}» перенесена на ${humanDate(to)}`, 'ok');
+    render();
+  } catch (error) {
+    toast('Не удалось перенести задачу. Проверьте связь.', 'err');
+    logEvent('save_failed', { what: 'task_move', message: String(error.message || error) });
+  } finally {
+    busy.delete(id);
   }
 }
 
 async function deleteTask(id) {
   const task = tasks.find((t) => t.id === id);
+  if (busy.has(id)) return;                      // «Да, удалить» нажали дважды
+  busy.add(id);
   try {
     const { error } = await sb.from('tasks').delete().eq('id', id);
     if (error) throw error;
     tasks = tasks.filter((t) => t.id !== id);
     pendingDelete = null;
-    if (editingId === id) resetTaskForm();
-    await logEvent('task_deleted', { task_id: id }, !!(task && task.is_demo));
+    logEvent('task_deleted', { task_id: id }, !!(task && task.is_demo));
     toast('Задача удалена', 'ok');
-    render();
+    if (editingId === id) resetTaskForm();
+    else render();
   } catch (error) {
     toast('Не удалось удалить задачу. Проверьте связь.', 'err');
-    await logEvent('save_failed', { what: 'task_delete', message: String(error.message || error) });
+    logEvent('save_failed', { what: 'task_delete', message: String(error.message || error) });
+  } finally {
+    busy.delete(id);
   }
 }
 
@@ -559,6 +676,90 @@ function deadlineJobsOfDay(dayIso) {
 function fmtHours(h) {
   const n = Math.round(h * 10) / 10;
   return `${String(n).replace('.', ',')} ч`;
+}
+
+/**
+ * Подсказка для перегруженного дня: какую задачу и на какой день перенести.
+ * Правила:
+ *  - переносим только невыполненную задачу этого дня;
+ *  - новый день — не раньше сегодняшнего и не позже срока сдачи задачи
+ *    (иначе нарушим правило «день работы ≤ срок сдачи»);
+ *  - на новом дне после переноса должно быть не больше DAY_LIMIT часов.
+ * Из подходящих вариантов выбираем по очереди: тот, что снимает перегруз целиком;
+ * день без конфликта дедлайнов (в день двух сдач лишняя работа ни к чему); ближайший по дате;
+ * тот, где после переноса останется меньше часов; более ранний.
+ * Возвращает { task, to, after } или null, если перенести некуда.
+ */
+function suggestMove(dayIso, todayIso = iso(new Date())) {
+  const load = loadOfDay(dayIso);
+  if (load <= DAY_LIMIT) return null;
+  const first = maxIso(todayIso, iso(addDays(fromIso(dayIso), -7)));
+  let best = null;
+  tasks.filter((t) => t.plan_date === dayIso && !t.done).forEach((t) => {
+    const h = Number(t.hours);
+    const last = minIso(t.deadline, iso(addDays(fromIso(maxIso(dayIso, todayIso)), 14)));
+    for (let d = fromIso(first); iso(d) <= last; d = addDays(d, 1)) {
+      const to = iso(d);
+      if (to === dayIso) continue;
+      const after = loadOfDay(to) + h;
+      if (after > DAY_LIMIT) continue;
+      const option = {
+        task: t, to, after,
+        resolves: load - h <= DAY_LIMIT,
+        calm: deadlineJobsOfDay(to).length < 2,
+        dist: Math.abs(daysBetween(dayIso, to)),
+      };
+      if (!best || betterMove(option, best)) best = option;
+    }
+  });
+  return best && { task: best.task, to: best.to, after: best.after };
+}
+
+function betterMove(a, b) {
+  if (a.resolves !== b.resolves) return a.resolves;
+  if (a.calm !== b.calm) return a.calm;
+  if (a.dist !== b.dist) return a.dist < b.dist;
+  if (a.after !== b.after) return a.after < b.after;
+  return a.to < b.to;
+}
+
+/** Невыполненные задачи с прошедших дней — их легко потерять, листая неделю вперёд. */
+function overdueTasks(todayIso = iso(new Date())) {
+  return tasks
+    .filter((t) => !t.done && t.plan_date < todayIso)
+    .sort((a, b) => a.deadline.localeCompare(b.deadline) || a.plan_date.localeCompare(b.plan_date));
+}
+
+/** Карточка задачи внутри дня. Кнопки — значки с подписью для экранного диктора;
+    на узких экранах (одна-две колонки) рядом со значком видна и подпись. */
+function taskItem(t, dayIso) {
+  const job = jobById(t.job_id);
+  const title = esc(t.title);
+  const confirming = pendingDelete === `task:${t.id}`;
+  const dueHere = t.deadline === dayIso;
+  const tagsHtml = (dueHere ? '<span class="tag deadline" title="Срок сдачи — в этот день">день сдачи</span>' : '')
+    + (t.is_demo ? '<span class="tag demo">демо</span>' : '');
+  return `<li class="task ${t.done ? 'done' : ''} ${editingId === t.id ? 'editing' : ''}"
+              style="border-left-color:${esc(jobColor(job))}">
+    <div class="task-title">${title}</div>
+    <div class="task-job">${esc(jobName(job))}</div>
+    <div class="task-meta">${fmtHours(t.hours)} · срок ${shortDate(t.deadline)}</div>
+    ${tagsHtml ? `<div class="task-tags">${tagsHtml}</div>` : ''}
+    <div class="task-actions">
+      <button class="btn small icon ${t.done ? '' : 'ok'}" data-done="${t.id}"
+              title="${t.done ? 'Вернуть в работу' : 'Отметить выполненной'}"
+              aria-label="${t.done ? 'Вернуть в работу' : 'Отметить выполненной'}: ${title}">${t.done ? '↺' : '✓'}<span class="lbl"> ${t.done ? 'Вернуть' : 'Выполнено'}</span></button>
+      <button class="btn small ghost icon" data-edit="${t.id}" title="Изменить или перенести"
+              aria-label="Изменить: ${title}">✎<span class="lbl"> Изменить</span></button>
+      <button class="btn small ghost danger icon" data-del="${t.id}" title="Удалить"
+              aria-label="Удалить: ${title}">✕<span class="lbl"> Удалить</span></button>
+    </div>
+    ${confirming ? `<div class="confirm">Удалить задачу «${title}»?
+      <div class="row">
+        <button class="btn small danger" data-del-yes="${t.id}">Да, удалить</button>
+        <button class="btn small ghost" data-cancel-del="1">Отмена</button>
+      </div></div>` : ''}
+  </li>`;
 }
 
 function renderWeek() {
@@ -583,44 +784,82 @@ function renderWeek() {
 
     const tags = [
       overload ? `<span class="tag overload" title="Больше ${DAY_LIMIT} часов работы в один день">перегруз</span>` : '',
-      conflict ? `<span class="tag conflict" title="Дедлайны от ${deadlineJobs.length} разных работ в один день">конфликт дедлайнов</span>` : '',
+      conflict ? `<span class="tag conflict" title="В этот день сдавать работу ${deadlineJobs.length} разным работодателям">конфликт дедлайнов</span>` : '',
     ].join('');
 
-    const items = dayTasks.map((t) => {
-      const job = jobById(t.job_id);
-      const isDeadlineToday = t.deadline === dayIso;
-      const confirming = pendingDelete === `task:${t.id}`;
-      return `<li class="task ${t.done ? 'done' : ''} ${editingId === t.id ? 'editing' : ''}"
-                  style="border-left-color:${esc(job ? job.color : '#9aa3b2')}">
-        <div class="task-title">${esc(t.title)}</div>
-        <div class="task-job">${esc(job ? job.name : 'работа удалена')}</div>
-        <div class="task-meta">
-          ${fmtHours(t.hours)} · срок ${humanDate(t.deadline)}
-          ${isDeadlineToday ? '<span class="tag deadline">сдать сегодня</span>' : ''}
-          ${t.is_demo ? '<span class="tag demo">демо</span>' : ''}
-        </div>
-        <div class="task-actions">
-          <button class="btn small" data-done="${t.id}">${t.done ? 'Вернуть' : 'Выполнено'}</button>
-          <button class="btn small ghost" data-edit="${t.id}">Изменить</button>
-          <button class="btn small ghost danger" data-del="${t.id}">Удалить</button>
-        </div>
-        ${confirming ? `<div class="confirm">Удалить задачу «${esc(t.title)}»?
-          <div class="row">
-            <button class="btn small danger" data-del-yes="${t.id}">Да, удалить</button>
-            <button class="btn small ghost" data-cancel-del="1">Отмена</button>
-          </div></div>` : ''}
-      </li>`;
-    }).join('');
+    // полоска загрузки дня: сколько из DAY_LIMIT часов уже занято
+    const loadBar = hours
+      ? `<div class="load ${overload ? 'over' : ''}" title="${fmtHours(hours)} из ${DAY_LIMIT} ч">
+           <span style="width:${Math.min(100, Math.round((hours / DAY_LIMIT) * 100))}%"></span></div>`
+      : '';
 
-    return `<article class="day ${dayIso === todayIso ? 'today' : ''} ${overload ? 'overload' : ''}">
+    // При конфликте объясняем, ЧТО сдавать: часть этих задач делается в другие дни,
+    // и без списка непонятно, откуда взялась метка.
+    const due = conflict
+      ? `<div class="due"><b>Сдать в этот день:</b><ul>${tasks
+          .filter((t) => t.deadline === dayIso && !t.done)
+          .map((t) => {
+            const job = jobById(t.job_id);
+            const when = t.plan_date === dayIso ? '' : ` <span class="muted">(делаю ${shortDate(t.plan_date)})</span>`;
+            return `<li><span class="dot" style="background:${esc(jobColor(job))}"></span><b>${esc(jobName(job))}</b>: ${esc(t.title)}${when}</li>`;
+          }).join('')}</ul></div>`
+      : '';
+
+    let hint = '';
+    if (overload) {
+      const move = suggestMove(dayIso, todayIso);
+      const extra = `<b>Перебор ${fmtHours(hours - DAY_LIMIT)}.</b>`;
+      hint = move
+        ? `<div class="hint">${extra} Можно перенести «${esc(move.task.title)}» (${fmtHours(move.task.hours)})
+             на ${shortDate(move.to)} — там будет ${fmtHours(move.after)}.
+             <button class="btn small" data-move="${move.task.id}" data-to="${move.to}"
+                     data-reason="overload_hint">Перенести</button></div>`
+        : `<div class="hint">${extra} До сроков нет дня, куда это влезет: договоритесь о переносе срока
+             или отдайте часть работы.</div>`;
+    }
+
+    return `<article class="day ${dayIso === todayIso ? 'today' : ''} ${overload ? 'overload' : ''} ${dayIso < todayIso ? 'past' : ''}">
       <div class="day-head">
         <span class="day-name">${cap(WEEKDAYS[i])}, ${d.getDate()} ${MONTHS[d.getMonth()]}</span>
         <span class="day-hours">${hours ? fmtHours(hours) : 'свободно'}${doneHours ? ` · сделано ${fmtHours(doneHours)}` : ''}</span>
       </div>
+      ${loadBar}
       ${tags ? `<div class="tags">${tags}</div>` : ''}
-      <ul class="tasks">${items || '<li class="empty-day">Задач нет</li>'}</ul>
+      ${due}${hint}
+      <ul class="tasks">${dayTasks.map((t) => taskItem(t, dayIso)).join('') || '<li class="empty-day">Задач нет</li>'}</ul>
     </article>`;
   }).join('');
+}
+
+/** Блок «Не сделано в прошлые дни» над неделей. Пустой — скрыт. */
+function renderBacklog() {
+  const todayIso = iso(new Date());
+  const list = overdueTasks(todayIso);
+  const box = $('backlog');
+  box.classList.toggle('hidden', !list.length);
+  if (!list.length) { box.innerHTML = ''; return; }
+
+  const late = list.filter((t) => t.deadline < todayIso).length;
+  const shown = list.slice(0, 6);
+  box.innerHTML = `
+    <h2>Не сделано в прошлые дни: ${list.length}</h2>
+    <p class="muted small">Эти задачи остались на прошедших днях и не отмечены выполненными.
+      ${late ? `У ${late} ${plural(late, 'задачи', 'задач', 'задач')} уже прошёл срок сдачи — поменяйте срок или договоритесь о переносе.` : ''}</p>
+    <ul class="backlog-list">${shown.map((t) => {
+      const job = jobById(t.job_id);
+      const isLate = t.deadline < todayIso;
+      return `<li class="task" style="border-left-color:${esc(jobColor(job))}">
+        <div class="task-title">${esc(t.title)}</div>
+        <div class="task-meta">${esc(jobName(job))} · план был ${shortDate(t.plan_date)} · срок ${shortDate(t.deadline)}</div>
+        ${isLate || t.is_demo ? `<div class="task-tags">${isLate ? '<span class="tag late">срок прошёл</span>' : ''}${t.is_demo ? '<span class="tag demo">демо</span>' : ''}</div>` : ''}
+        <div class="task-actions">
+          ${isLate ? '' : `<button class="btn small primary" data-move="${t.id}" data-to="${todayIso}" data-reason="backlog_today">На сегодня</button>`}
+          <button class="btn small" data-done="${t.id}">Выполнено</button>
+          <button class="btn small ghost" data-edit="${t.id}">Изменить</button>
+        </div>
+      </li>`;
+    }).join('')}</ul>
+    ${list.length > shown.length ? `<p class="muted small">И ещё ${list.length - shown.length} — листайте неделю назад.</p>` : ''}`;
 }
 
 function renderSummary() {
@@ -632,7 +871,7 @@ function renderSummary() {
   const doneCount = weekTasks.filter((t) => t.done).length;
 
   $('summary').innerHTML = `
-    <div class="stat"><span class="muted small">Часов работы на неделе</span><b>${fmtHours(hours)}</b></div>
+    <div class="stat"><span class="muted small">Осталось работы на неделе</span><b>${fmtHours(hours)}</b></div>
     <div class="stat ${overloaded ? 'alert' : ''}"><span class="muted small">Перегруженных дней (> ${DAY_LIMIT} ч)</span><b>${overloaded}</b></div>
     <div class="stat ${conflicts ? 'alert' : ''}"><span class="muted small">Конфликтов дедлайнов</span><b>${conflicts}</b></div>
     <div class="stat"><span class="muted small">Выполнено задач</span><b>${doneCount} из ${weekTasks.length}</b></div>`;
@@ -641,26 +880,37 @@ function renderSummary() {
 function render() {
   renderJobs();
   renderSummary();
+  renderBacklog();
   renderWeek();
 }
 
 /* ========================== 8. Демо-данные ========================== */
 
 /**
- * Создаёт 3 работы и 8 задач с пометкой is_demo = true.
- * Специально закладываем один перегруженный день (> 8 ч)
- * и один день с дедлайнами от двух разных работ.
+ * Создаёт 3 работы и 9 задач с пометкой is_demo = true.
+ * Специально закладываем один перегруженный день (> 8 ч),
+ * один день с дедлайнами от двух разных работ
+ * и одну вчерашнюю невыполненную задачу (для блока «Не сделано в прошлые дни»).
  */
 async function seedDemo() {
   const btn = $('seedDemo');
   if (btn.disabled) return;
+  if (jobs.some((j) => j.is_demo)) {
+    toast('Демо уже заполнено. Чтобы создать заново, сначала нажмите «Удалить демо».');
+    return;
+  }
   if (!navigator.onLine) { toast('Нет интернета — демо не создать.', 'err'); return; }
   btn.disabled = true;
   const label = btn.textContent;
   btn.textContent = 'Создаём…';
 
-  const mon = mondayOf(new Date());
+  // Демо кладём на неделю вперёд: на эту, если сегодня понедельник, иначе на следующую.
+  // Иначе к середине недели половина демо-задач оказывалась бы в прошлом.
+  const today = new Date();
+  const thisMonday = mondayOf(today);
+  const mon = iso(thisMonday) === iso(today) ? thisMonday : addDays(thisMonday, 7);
   const D = (n) => iso(addDays(mon, n));
+  const YESTERDAY = iso(addDays(today, -1));
 
   try {
     const { data: newJobs, error: jobsError } = await sb.from('jobs').insert([
@@ -685,20 +935,20 @@ async function seedDemo() {
       // дедлайн у «Клиента А» намеренно в D(4), где у него уже есть дедлайн, а не в D(6):
       // иначе в D(6) сошлись бы дедлайны «Подработки» и «Клиента А» и конфликтов стало бы два, а нужен один.
       { job_id: client.id, title: 'Демо: согласовать бюджет', plan_date: D(4), deadline: D(4), hours: 1.5 },
-    ].map((t) => ({
-      ...t, is_demo: true, user_id: user.id,
-      client_request_id: (crypto.randomUUID && crypto.randomUUID()) || `${Date.now()}-${Math.random()}`,
-    }));
+      // вчерашняя невыполненная задача — попадает в блок «Не сделано в прошлые дни»
+      { job_id: extra.id, title: 'Демо: отправить счёт', plan_date: YESTERDAY, deadline: D(1), hours: 1 },
+    ].map((t) => ({ ...t, is_demo: true, user_id: user.id, client_request_id: newRequestId() }));
 
     const { error: tasksError } = await sb.from('tasks').insert(demoTasks);
     if (tasksError) throw tasksError;
 
-    await logEvent('demo_seeded', { jobs: 3, tasks: demoTasks.length }, true);
-    toast('Демо-данные созданы: 3 работы и 8 задач', 'ok');
+    logEvent('demo_seeded', { jobs: 3, tasks: demoTasks.length }, true);
+    weekStart = mon;                         // сразу показываем неделю с демо
     await loadAll();
+    toast(`Демо на неделю ${humanDate(D(0))} — ${humanDate(D(6))}: 3 работы, ${demoTasks.length} задач`, 'ok');
   } catch (error) {
     toast('Не удалось создать демо-данные.', 'err');
-    await logEvent('save_failed', { what: 'demo_seed', message: String(error.message || error) }, true);
+    logEvent('save_failed', { what: 'demo_seed', message: String(error.message || error) }, true);
   } finally {
     btn.disabled = false;
     btn.textContent = label;
@@ -708,18 +958,22 @@ async function seedDemo() {
 async function clearDemo() {
   const btn = $('clearDemo');
   if (btn.disabled) return;
+  if (!jobs.some((j) => j.is_demo) && !tasks.some((t) => t.is_demo)) {
+    toast('Демо-данных нет — удалять нечего.');
+    return;
+  }
   btn.disabled = true;
   try {
     const t = await sb.from('tasks').delete().eq('is_demo', true);
     if (t.error) throw t.error;
     const j = await sb.from('jobs').delete().eq('is_demo', true);
     if (j.error) throw j.error;
-    await logEvent('demo_cleared', {}, true);
+    logEvent('demo_cleared', {}, true);
     toast('Демо-данные удалены', 'ok');
     await loadAll();
   } catch (error) {
     toast('Не удалось удалить демо-данные.', 'err');
-    await logEvent('save_failed', { what: 'demo_clear', message: String(error.message || error) }, true);
+    logEvent('save_failed', { what: 'demo_clear', message: String(error.message || error) }, true);
   } finally {
     btn.disabled = false;
   }
@@ -735,6 +989,7 @@ function bindEvents() {
   $('jobForm').addEventListener('submit', addJob);
   $('taskForm').addEventListener('submit', submitTask);
   $('taskCancel').addEventListener('click', resetTaskForm);
+  $('taskDeadline').addEventListener('change', syncPlanMax);
 
   $('seedDemo').addEventListener('click', seedDemo);
   $('clearDemo').addEventListener('click', clearDemo);
@@ -749,12 +1004,20 @@ function bindEvents() {
     if (!el) return;
     const d = el.dataset;
     if (d.done) toggleDone(d.done);
+    else if (d.move) moveTask(d.move, d.to, d.reason || 'manual');
     else if (d.edit) startEdit(d.edit);
     else if (d.del) { pendingDelete = `task:${d.del}`; render(); }
     else if (d.delYes) deleteTask(d.delYes);
     else if (d.delJob) { pendingDelete = `job:${d.delJob}`; render(); }
     else if (d.delJobYes) deleteJob(d.delJobYes);
     else if (d.cancelDel) { pendingDelete = null; render(); }
+  });
+
+  // Esc закрывает подтверждение удаления, а если его нет — выходит из правки задачи
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    if (pendingDelete) { pendingDelete = null; render(); }
+    else if (editingId) resetTaskForm();
   });
 
   // Нет интернета
@@ -784,7 +1047,7 @@ async function start() {
 
   sb.auth.onAuthStateChange((event, session) => {
     if (session && session.user) {
-      if (!user) onSignedIn(session);
+      onSignedIn(session);               // повторный вызов для той же сессии ничего не делает
     } else if (event === 'SIGNED_OUT') {
       onSignedOut();
     }

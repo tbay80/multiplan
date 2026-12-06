@@ -15,6 +15,10 @@ src += `
   setJobs: v => { jobs = v; }, setTasks: v => { tasks = v; },
   setWeek: v => { weekStart = v; }, getWeek: () => weekStart,
   logEvent, readQueue, writeQueue, flushQueue, DAY_LIMIT,
+  shortDate, daysBetween, newRequestId, suggestMove, overdueTasks, renderBacklog,
+  submitTask, startEdit, resetTaskForm, onSignedIn, toggleDone,
+  setSb: v => { sb = v; }, setUser: v => { user = v; }, getUser: () => user,
+  getTasks: () => tasks, getEditing: () => editingId,
 };`;
 
 // ------- поддельный DOM -------
@@ -50,8 +54,12 @@ const ctx = {
     getItem: (k) => (storage.has(k) ? storage.get(k) : null),
     setItem: (k, v) => storage.set(k, v), removeItem: (k) => storage.delete(k),
   },
-  crypto: { randomUUID: () => 'id-' + Math.random().toString(16).slice(2) },
+  crypto: {
+    randomUUID: () => 'id-' + Math.random().toString(16).slice(2),
+    getRandomValues: (a) => { for (let i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256); return a; },
+  },
   console, setTimeout, clearTimeout, JSON, Math, Date, Number, String, Object, Array, Set, Boolean, isFinite,
+  Uint8Array, Promise,
 };
 ctx.globalThis = ctx;
 vm.createContext(ctx);
@@ -142,7 +150,10 @@ ok('в сводке «1 из 7» выполнено', sum.includes('1 из 7'), 
 console.log('\n=== Демо-набор (данные читаются прямо из app.js) ===');
 const demoLines = [...fs.readFileSync(SRC, 'utf8').matchAll(
   /job_id:\s*(\w+)\.id,\s*title:\s*'([^']+)',\s*plan_date:\s*D\((\d)\),\s*deadline:\s*D\((\d)\),\s*hours:\s*([\d.]+)/g)];
-ok('в демо 8 задач', demoLines.length === 8, String(demoLines.length));
+ok('в демо 8 задач на демо-неделе', demoLines.length === 8, String(demoLines.length));
+const yLine = fs.readFileSync(SRC, 'utf8').match(
+  /job_id:\s*(\w+)\.id,\s*title:\s*'([^']+)',\s*plan_date:\s*YESTERDAY,\s*deadline:\s*D\((\d)\),\s*hours:\s*([\d.]+)/);
+ok('плюс 1 вчерашняя невыполненная задача (для блока «Не сделано»)', !!yLine, String(yLine));
 const demoJobs = new Set(demoLines.map(m => m[1]));
 ok('в демо 3 работы', demoJobs.size === 3, [...demoJobs].join(','));
 ok('у всех демо-задач plan_date <= deadline', demoLines.every(m => Number(m[3]) <= Number(m[4])));
@@ -154,6 +165,8 @@ T.setTasks(demoLines.map(m => t({
   deadline: T.iso(T.addDays(mon0, Number(m[4]))),
   hours: Number(m[5]), is_demo: true,
 })));
+if (yLine) ctx.__T.getTasks().push(t({ job_id: yLine[1], title: yLine[2],
+  plan_date: T.iso(T.addDays(mon0, -1)), deadline: T.iso(T.addDays(mon0, Number(yLine[3]))), hours: Number(yLine[4]), is_demo: true }));
 const demoDays = Array.from({ length: 7 }, (_, i) => T.iso(T.addDays(mon0, i)));
 const demoOver = demoDays.filter(d => T.loadOfDay(d) > T.DAY_LIMIT);
 const demoConf = demoDays.filter(d => T.deadlineJobsOfDay(d).length >= 2);
@@ -176,5 +189,187 @@ await T.flushQueue();
 ok('офлайн: flushQueue не теряет очередь', T.readQueue().length === 2, JSON.stringify(T.readQueue()));
 storage.clear();
 ok('очередь переживает «перезапуск» (читается из localStorage)', T.readQueue().length === 0);
+console.log('\n=== Подсказка при перегрузе (демо-неделя) ===');
+const Dd = (n) => T.iso(T.addDays(mon0, n));
+let mv = T.suggestMove(Dd(2), Dd(0));            // «сегодня» — понедельник демо-недели
+ok('перегруз в среду → подсказка есть', !!mv);
+ok('предлагает «расшифровать интервью» на вторник, там станет 5,5 ч',
+   mv && mv.task.title.includes('расшифровать') && mv.to === Dd(1) && mv.after === 5.5,
+   mv && `${mv.task.title} → ${mv.to}, ${mv.after}`);
+ok('в четверг (день двух сдач) не переносит, хоть там и свободнее', mv && mv.to !== Dd(3));
+mv = T.suggestMove(Dd(2), Dd(2));                // «сегодня» — сама среда: вторник уже прошёл
+ok('в прошлое не переносит: при «сегодня = среда» предлагает день не раньше среды', mv && mv.to > Dd(2), mv && mv.to);
+ok('и не позже срока сдачи задачи', mv && mv.to <= mv.task.deadline, mv && `${mv.to} ≤ ${mv.task.deadline}`);
+ok('после переноса на новом дне не больше 8 ч', mv && mv.after <= T.DAY_LIMIT, mv && mv.after);
+ok('нет перегруза → подсказки нет', T.suggestMove(Dd(1), Dd(0)) === null);
+T.setTasks([t({ job_id: 'j1', title: 'огромная', plan_date: '2026-12-09', deadline: '2026-12-09', hours: 10 })]);
+ok('перенести некуда (10 ч в день сдачи) → null, а не плохой совет', T.suggestMove('2026-12-09', '2026-12-07') === null);
+
+console.log('\n=== Неделя объясняет конфликт и перегруз ===');
+T.setJobs([{ id: 'studio', name: 'Студия', color: '#4f7cff' }, { id: 'client', name: 'Клиент А', color: '#e2663c' },
+           { id: 'extra', name: 'Подработка', color: '#18a06a' }]);
+// Неделя — следующая после настоящего «сегодня»: в прошедшую неделю подсказка
+// переносить не станет (и правильно), а здесь проверяем именно кнопку.
+const monF = T.addDays(T.mondayOf(new Date()), 7);
+const Df = (n) => T.iso(T.addDays(monF, n));
+T.setTasks(demoLines.map(m => t({ job_id: m[1], title: m[2], plan_date: Df(Number(m[3])),
+  deadline: Df(Number(m[4])), hours: Number(m[5]) })));
+T.setWeek(monF);
+T.renderWeek();
+const wk = document.getElementById('week').innerHTML;
+const thu = wk.split('<article').find(a => a.includes('Четверг'));
+ok('в дне конфликта есть «Сдать в этот день» с обеими работами',
+   thu.includes('Сдать в этот день') && thu.includes('Студия') && thu.includes('Клиент А'));
+ok('задача, которая делается в другой день, подписана «(делаю вт, …)»', /делаю вт, \d+ дек/.test(thu));
+const wed = wk.split('<article').find(a => a.includes('Среда'));
+ok('в перегруженном дне есть кнопка «Перенести» с датой', /data-move="[^"]+" data-to="\d{4}-\d\d-\d\d"/.test(wed));
+ok('перебор посчитан: 9,5 − 8 = 1,5 ч', wed.includes('Перебор 1,5 ч'));
+ok('полоска загрузки дня есть и помечена перегрузом', wed.includes('class="load over"'));
+ok('короткая дата: «вт, 8 дек»', T.shortDate('2026-12-08') === 'вт, 8 дек', T.shortDate('2026-12-08'));
+ok('разница дат не сбивается переводом часов (28.03 → 30.03 = 2 дня)', T.daysBetween('2026-03-28', '2026-03-30') === 2);
+
+console.log('\n=== Блок «Не сделано в прошлые дни» ===');
+const todayIso = T.iso(new Date());
+const yest = T.iso(T.addDays(new Date(), -1)), weekAgo = T.iso(T.addDays(new Date(), -7));
+const tomorrow = T.iso(T.addDays(new Date(), 1));
+T.setTasks([
+  t({ job_id: 'studio', title: 'вчера, срок завтра', plan_date: yest, deadline: tomorrow, hours: 1 }),
+  t({ job_id: 'client', title: 'неделю назад, срок прошёл', plan_date: weekAgo, deadline: yest, hours: 2 }),
+  t({ job_id: 'client', title: 'вчера, но сделано', plan_date: yest, deadline: yest, hours: 1, done: true }),
+  t({ job_id: 'studio', title: 'на сегодня', plan_date: todayIso, deadline: todayIso, hours: 1 }),
+]);
+const od = T.overdueTasks(todayIso);
+ok('берёт только невыполненные с прошлых дней (2 из 4)', od.length === 2, od.map(x => x.title).join(' | '));
+ok('сначала то, у чего срок раньше', od[0] && od[0].title.includes('срок прошёл'));
+T.renderBacklog();
+const bl = document.getElementById('backlog');
+ok('блок показан и называет число', !bl._classes.has('hidden') && bl.innerHTML.includes('Не сделано в прошлые дни: 2'));
+ok('у просроченной — метка «срок прошёл» и нет «На сегодня» (нарушило бы срок)',
+   bl.innerHTML.includes('срок прошёл') && (bl.innerHTML.match(/На сегодня/g) || []).length === 1);
+T.setTasks([]); T.renderBacklog();
+ok('нечего показывать → блок скрыт', bl._classes.has('hidden'));
+
+console.log('\n=== Подставная база: вход, сохранение, очередь ===');
+function makeSb(db, hook) {
+  return { from(table) {
+    const q = { table, op: 'select', payload: null, filters: [], single: false };
+    const api = {
+      select() { return api; }, order() { return api; }, single() { q.single = true; return api; },
+      insert(p) { q.op = 'insert'; q.payload = p; return api; },
+      update(p) { q.op = 'update'; q.payload = p; return api; },
+      delete() { q.op = 'delete'; return api; },
+      eq(k, v) { q.filters.push([k, v]); return api; },
+      then(res, rej) {
+        const custom = hook && hook(q, db);
+        let r = custom;
+        if (!r) {
+          db[table] = db[table] || [];
+          if (q.op === 'select') r = { data: db[table].slice(), error: null };
+          if (q.op === 'insert') { const rows = (Array.isArray(q.payload) ? q.payload : [q.payload]).map(x => ({ id: 'r' + Math.random(), done: false, ...x }));
+            db[table].push(...rows); r = { data: q.single ? rows[0] : rows, error: null }; }
+          if (q.op === 'update') { const hit = db[table].filter(x => q.filters.every(([k, v]) => x[k] === v));
+            hit.forEach(x => Object.assign(x, q.payload)); r = { data: q.single ? { ...hit[0] } : hit, error: null }; }
+        }
+        return Promise.resolve(r).then(res, rej);
+      },
+    };
+    return api;
+  } };
+}
+const tick = () => new Promise(r => setTimeout(r, 0));
+ctx.navigator.onLine = true;                      // раздел про очередь выше оставил «офлайн»
+
+// 1) двойное сообщение о сессии
+storage.clear();
+let db = { jobs: [], tasks: [], events: [] };
+T.setSb(makeSb(db)); T.setUser(null);
+const session = { user: { id: 'u1', email: 'a@b.c' } };
+await Promise.all([T.onSignedIn(session), T.onSignedIn(session)]);
+await tick();
+ok('сессия пришла дважды → session_start записан один раз',
+   db.events.filter(e => e.name === 'session_start').length === 1, JSON.stringify(db.events.map(e => e.name)));
+
+// 2) потерянный ответ при сохранении задачи
+db = { jobs: [{ id: 'j1', name: 'Студия', color: '#000' }], tasks: [], events: [] };
+const seenIds = [];
+let attempt = 0;
+T.setSb(makeSb(db, (q, d) => {
+  if (q.table !== 'tasks' || q.op !== 'insert') return null;
+  attempt++;
+  seenIds.push(q.payload.client_request_id);
+  if (d.tasks.some(x => x.client_request_id === q.payload.client_request_id))
+    return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "tasks_client_request_id_key"' } };
+  d.tasks.push({ id: 'saved1', ...q.payload });
+  if (attempt === 1) return { data: null, error: { message: 'Failed to fetch' } };   // в базу записалось, ответ потерялся
+  return { data: { id: 'saved' + attempt, ...q.payload }, error: null };
+}));
+T.setUser({ id: 'u1' }); T.setJobs(db.jobs); T.setTasks([]);
+const fill = (title) => {
+  document.getElementById('taskTitle').value = title; document.getElementById('taskJob').value = 'j1';
+  document.getElementById('taskDeadline').value = '2026-12-10'; document.getElementById('taskPlan').value = '2026-12-09';
+  document.getElementById('taskHours').value = '2';
+};
+const ev = { preventDefault() {} };
+fill('Отчёт');
+await T.submitTask(ev);
+ok('ответ потерялся → понятная ошибка, форма не очищена',
+   err().includes('Не удалось сохранить') && document.getElementById('taskTitle').value === 'Отчёт', err());
+await T.submitTask(ev);
+ok('повторное нажатие отправило ТОТ ЖЕ client_request_id', seenIds.length === 2 && seenIds[0] === seenIds[1], JSON.stringify(seenIds));
+ok('в базе одна задача, а не две', db.tasks.length === 1, String(db.tasks.length));
+ok('человеку сказали, что задача уже сохранена', document.getElementById('toast').textContent.includes('уже сохранена'),
+   document.getElementById('toast').textContent);
+fill('Отчёт'); await T.submitTask(ev);
+ok('новая задача после успешной — уже с новым id', seenIds[2] && seenIds[2] !== seenIds[0]);
+
+// 3) подпись кнопки после сохранения правки
+T.setTasks([{ id: 'e1', job_id: 'j1', title: 'Правка', plan_date: '2026-12-09', deadline: '2026-12-10', hours: 1, done: false }]);
+db.tasks.push({ id: 'e1', job_id: 'j1', title: 'Правка', plan_date: '2026-12-09', deadline: '2026-12-10', hours: 1, done: false });
+T.setSb(makeSb(db));
+T.startEdit('e1');
+ok('в режиме правки кнопка «Сохранить изменения»', document.getElementById('taskSubmit').textContent === 'Сохранить изменения');
+await T.submitTask(ev);
+ok('после сохранения правки кнопка снова «Добавить задачу» (раньше оставалась «Сохранить изменения»)',
+   document.getElementById('taskSubmit').textContent === 'Добавить задачу' && T.getEditing() === null,
+   document.getElementById('taskSubmit').textContent);
+
+// 4) двойной клик по «Выполнено»
+let doneCalls = 0;
+T.setSb(makeSb(db, (q) => { if (q.table === 'tasks' && q.op === 'update') doneCalls++; return null; }));
+await Promise.all([T.toggleDone('e1'), T.toggleDone('e1')]);
+ok('двойной клик по «Выполнено» — один запрос, а не два', doneCalls === 1, String(doneCalls));
+
+// 5) очередь событий и смена аккаунта
+storage.clear();
+T.writeQueue([
+  { name: 'task_created', props: {}, is_demo: false, user_id: 'u1', created_at: '2026-12-01T10:00:00.000Z' },
+  { name: 'task_done', props: {}, is_demo: false, user_id: 'u2', created_at: '2026-12-01T11:00:00.000Z' },
+]);
+db = { jobs: [], tasks: [], events: [] };
+T.setSb(makeSb(db)); T.setUser({ id: 'u1' }); ctx.navigator.onLine = true;
+await T.flushQueue();
+ok('досылаются только события этого аккаунта', db.events.length === 1 && db.events[0].name === 'task_created',
+   JSON.stringify(db.events));
+ok('у досланного события время, когда оно случилось, а не когда дошло', db.events[0] && db.events[0].created_at === '2026-12-01T10:00:00.000Z');
+ok('событие другого аккаунта ждёт в очереди', T.readQueue().length === 1 && T.readQueue()[0].user_id === 'u2');
+
+// 6) запасной UUID
+const realUUID = ctx.crypto.randomUUID; delete ctx.crypto.randomUUID;
+const fallback = T.newRequestId(); ctx.crypto.randomUUID = realUUID;
+ok('без crypto.randomUUID (старые iPhone) id всё равно настоящий UUID v4',
+   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(fallback), fallback);
+
+console.log('\n=== Панель метрик: защита от чужого HTML ===');
+const dsrc = fs.readFileSync(fileURLToPath(new URL('./dashboard.js', import.meta.url)), 'utf8')
+  + '\n;globalThis.__D = { renderMetrics };';
+const dEls = new Map();
+const dctx = { document: { getElementById: (id) => { if (!dEls.has(id)) dEls.set(id, el(id)); return dEls.get(id); },
+  addEventListener() {} }, window: { APP_CONFIG: {} }, navigator: { onLine: true }, console, String, Number, Object, Date, JSON };
+dctx.globalThis = dctx; vm.createContext(dctx); vm.runInContext(dsrc, dctx);
+dctx.__D.renderMetrics({ events_by_name: { '<img src=x onerror=alert(1)>': 3, task_created: 2 }, done_rate: 12.5 });
+const evHtml = dEls.get('eventsBody').innerHTML;
+ok('название события с HTML выводится текстом', !evHtml.includes('<img') && evHtml.includes('&lt;img'), evHtml.slice(0, 120));
+ok('числа на панели по-прежнему на месте (12,5%)', dEls.get('metrics').innerHTML.includes('12,5%'));
+
 console.log(`\nИтого: ${pass} прошло, ${fail} упало\n`);
 process.exit(fail ? 1 : 0);
