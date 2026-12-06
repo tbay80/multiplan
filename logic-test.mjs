@@ -442,5 +442,15 @@ const evHtml = dEls.get('eventsBody').innerHTML;
 ok('название события с HTML выводится текстом', !evHtml.includes('<img') && evHtml.includes('&lt;img'), evHtml.slice(0, 120));
 ok('числа на панели по-прежнему на месте (12,5%)', dEls.get('metrics').innerHTML.includes('12,5%'));
 
+console.log('\n=== Номер версии файлов в html (защита от старого кеша) ===');
+const html = (f) => fs.readFileSync(fileURLToPath(new URL('./' + f, import.meta.url)), 'utf8');
+const refs = ['index.html', 'dashboard.html'].flatMap((f) =>
+  [...html(f).matchAll(/(?:href|src)="((?:style|app|config|dashboard)\.(?:css|js))(\?v=(\d+))?"/g)]
+    .map((m) => ({ file: f, asset: m[1], v: m[3] })));
+ok('все локальные css/js подключены с ?v=', refs.length >= 6 && refs.every((r) => r.v),
+   refs.filter((r) => !r.v).map((r) => `${r.file}: ${r.asset}`).join(', '));
+ok('номер версии одинаковый во всех ссылках обоих html', new Set(refs.map((r) => r.v)).size === 1,
+   refs.map((r) => `${r.asset}?v=${r.v}`).join(' '));
+
 console.log(`\nИтого: ${pass} прошло, ${fail} упало\n`);
 process.exit(fail ? 1 : 0);
