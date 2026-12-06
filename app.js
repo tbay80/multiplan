@@ -18,6 +18,7 @@
 const CFG = window.APP_CONFIG || {};
 const DAY_LIMIT = Number(CFG.DAY_LIMIT_HOURS) || 8;
 const QUEUE_KEY = 'multiplan_event_queue';
+const HOURS_KEY = 'multiplan_job_hours';   // сколько часов обычно ставят задачам каждой работы
 
 let sb = null;          // клиент Supabase
 let user = null;        // текущий пользователь
@@ -28,6 +29,9 @@ let editingId = null;   // id задачи, которую редактируе�
 let pendingDelete = null; // id задачи/работы, для которой показано подтверждение
 const busy = new Set();   // id задач/работ, по которым уже идёт запрос (второй клик игнорируем)
 let pendingRequest = null; // { key, id } — client_request_id для текущего содержимого формы
+let autoHours = null;     // часы, подставленные автоматически (пока человек их не трогал)
+let entrySource = 'form'; // откуда начали задачу: 'form' или 'day_plus' (кнопка «+» в дне)
+let quickPicks = 0;       // сколько раз в этой задаче нажали быстрые кнопки дат и часов
 
 const $ = (id) => document.getElementById(id);
 
@@ -117,12 +121,25 @@ function plural(n, one, few, many) {
 }
 
 let toastTimer = null;
-function toast(message, kind = '') {
+let toastAction = null;   // { label, run } — кнопка в тосте, например «Отменить»
+
+/** Всплывающее сообщение внизу. С action — с кнопкой и дольше (6 с), чтобы успеть нажать. */
+function toast(message, kind = '', action = null) {
   const el = $('toast');
-  el.textContent = message;
+  toastAction = action;
+  el.innerHTML = esc(message)
+    + (action ? ` <button type="button" class="toast-btn" data-toast-action="1">${esc(action.label)}</button>` : '');
   el.className = `toast ${kind}`;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add('hidden'), 3500);
+  toastTimer = setTimeout(() => { el.classList.add('hidden'); toastAction = null; }, action ? 6000 : 3500);
+}
+
+function runToastAction() {
+  const action = toastAction;
+  toastAction = null;
+  $('toast').classList.add('hidden');
+  if (action) return action.run();
+  return undefined;
 }
 
 /** Показать ошибку поля и записать событие validation_error (форма не очищается). */
@@ -355,6 +372,7 @@ function renderJobs() {
     ? jobs.map((j) => `<option value="${j.id}">${esc(j.name)}${j.is_demo ? ' (демо)' : ''}</option>`).join('')
     : '<option value="">— сначала добавьте работу —</option>';
   if (keep && jobs.some((j) => j.id === keep)) select.value = keep;
+  fillHours();
 }
 
 async function addJob(event) {
@@ -485,6 +503,9 @@ function resetTaskForm() {
   const keepJob = $('taskJob').value;   // следующую задачу чаще всего добавляют к той же работе
   editingId = null;
   pendingRequest = null;
+  entrySource = 'form';
+  quickPicks = 0;
+  autoHours = null;
   $('taskForm').reset();
   $('taskJob').value = keepJob;
   $('taskFormTitle').textContent = 'Новая задача';
@@ -500,11 +521,121 @@ function prefillDates() {
   if (!$('taskPlan').value) $('taskPlan').value = today;
   if (!$('taskDeadline').value) $('taskDeadline').value = today;
   syncPlanMax();
+  fillHours();
+  syncChips();
 }
 
 /** В календаре «Когда делаю» дни после срока сдачи становятся недоступны. */
 function syncPlanMax() {
   $('taskPlan').max = $('taskDeadline').value || '';
+}
+
+/**
+ * Дата для быстрой кнопки:
+ *  today — сегодня; tomorrow — завтра;
+ *  fri — ближайшая пятница (сегодня, если сегодня пятница; в выходные — следующая);
+ *  mon — следующий понедельник (всегда после сегодня).
+ */
+function quickDate(when, now = new Date()) {
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const wd = (today.getDay() + 6) % 7;            // пн = 0 … вс = 6
+  if (when === 'today') return iso(today);
+  if (when === 'tomorrow') return iso(addDays(today, 1));
+  if (when === 'fri') return iso(addDays(today, (4 - wd + 7) % 7));
+  if (when === 'mon') return iso(addDays(today, 7 - wd));
+  return '';
+}
+
+/** Подсветить быстрые кнопки, совпадающие с тем, что сейчас в полях; подписать «пт 11», «пн 14». */
+function syncChips() {
+  document.querySelectorAll('[data-when]').forEach((b) => {
+    const date = quickDate(b.dataset.when);
+    const d = fromIso(date);
+    if (b.dataset.when === 'fri' || b.dataset.when === 'mon') {
+      b.textContent = `${b.dataset.when === 'fri' ? 'пт' : 'пн'} ${d.getDate()}`;
+    }
+    b.title = `${WEEKDAYS[(d.getDay() + 6) % 7]}, ${humanDate(date)}`;
+    const on = $(b.dataset.dateFor).value === date;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', String(on));
+  });
+  const hours = Number(String($('taskHours').value).replace(',', '.'));
+  document.querySelectorAll('[data-hours]').forEach((b) => {
+    const on = hours === Number(b.dataset.hours);
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', String(on));
+  });
+}
+
+/** Быстрая кнопка даты. Если срок поставили раньше дня работы — день работы сдвигаем на срок:
+    иначе форма всё равно не сохранится. (Только для кнопок: при ручном вводе даты по цифрам
+    промежуточные значения вроде «0002-12-10» сдвинули бы день работы в никуда.) */
+function pickDate(fieldId, when) {
+  $(fieldId).value = quickDate(when);
+  quickPicks += 1;
+  if (fieldId === 'taskDeadline') {
+    const plan = $('taskPlan');
+    if (plan.value && plan.value > $('taskDeadline').value) plan.value = $('taskDeadline').value;
+    syncPlanMax();
+  }
+  syncChips();
+}
+
+function pickHours(value) {
+  $('taskHours').value = value;
+  autoHours = null;                       // выбрал человек — при смене работы не перезаписываем
+  quickPicks += 1;
+  syncChips();
+}
+
+function readJobHours() {
+  try { return JSON.parse(localStorage.getItem(HOURS_KEY) || '{}'); }
+  catch { return {}; }
+}
+
+function rememberHours(jobId, hours) {
+  const map = readJobHours();
+  map[jobId] = hours;
+  try { localStorage.setItem(HOURS_KEY, JSON.stringify(map)); }
+  catch { /* localStorage недоступен — просто не запоминаем */ }
+}
+
+/** Часы по умолчанию для работы: сколько ставили в прошлый раз, иначе 1 ч. */
+function defaultHours(jobId) {
+  const h = Number(readJobHours()[jobId]);
+  return h > 0 && h <= 24 ? h : 1;
+}
+
+/**
+ * Подставить часы для выбранной работы — только если поле пустое или в нём наше же
+ * автоматическое значение. То, что человек ввёл сам, не трогаем. При правке задачи не трогаем.
+ */
+function fillHours() {
+  if (editingId) return;
+  const field = $('taskHours');
+  if (field.value !== '' && String(field.value) !== String(autoHours)) return;
+  autoHours = defaultHours($('taskJob').value);
+  field.value = String(autoHours);
+  syncChips();
+}
+
+/** Кнопка «+» в дне недели: форма открывается с этим днём как днём работы. */
+function addOnDay(dayIso) {
+  if (editingId) resetTaskForm();
+  pendingDelete = null;
+  $('taskPlan').value = dayIso;
+  // срок — не раньше этого дня, иначе задача не сохранится; если срок уже позже — оставляем
+  if (!$('taskDeadline').value || $('taskDeadline').value < dayIso) $('taskDeadline').value = dayIso;
+  syncPlanMax();
+  syncChips();
+  entrySource = 'day_plus';
+  clearErrors($('taskForm'), 'taskError');
+  const card = $('taskCard');
+  card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  card.classList.remove('flash');
+  void card.offsetWidth;                  // перезапуск анимации подсветки
+  card.classList.add('flash');
+  $('taskTitle').focus({ preventScroll: true });
 }
 
 /** После сохранения курсор снова в «Что сделать» — удобно добавлять задачи подряд.
@@ -560,7 +691,8 @@ async function submitTask(event) {
         throw error;
       }
       tasks.push(data);
-      logEvent('task_created', { task_id: data.id, hours: row.hours });
+      rememberHours(row.job_id, row.hours);
+      logEvent('task_created', { task_id: data.id, hours: row.hours, source: entrySource, quick_picks: quickPicks });
       toast('Задача сохранена', 'ok');
     }
     weekStart = mondayOf(fromIso(row.plan_date));   // показываем неделю, куда попала задача
@@ -588,7 +720,9 @@ function startEdit(id) {
   $('taskDeadline').value = task.deadline;
   $('taskPlan').value = task.plan_date;
   $('taskHours').value = task.hours;
+  autoHours = null;
   syncPlanMax();
+  syncChips();
   $('taskFormTitle').textContent = 'Изменить задачу';
   $('taskSubmit').textContent = 'Сохранить изменения';
   $('taskCancel').classList.remove('hidden');
@@ -637,24 +771,46 @@ async function moveTask(id, to, reason) {
   }
 }
 
+/**
+ * Удаление задачи — сразу, без «Вы уверены?», но с кнопкой «Отменить» в тосте (6 секунд).
+ * Так быстрее, а от случайного нажатия защищает не вопрос, а возможность вернуть.
+ * Возврат — та же строка целиком (тот же id), поэтому задача встаёт на место как была.
+ */
 async function deleteTask(id) {
   const task = tasks.find((t) => t.id === id);
-  if (busy.has(id)) return;                      // «Да, удалить» нажали дважды
+  if (!task || busy.has(id)) return;             // «✕» нажали дважды
+  if (!navigator.onLine) { toast('Нет интернета — удалить не получится.', 'err'); return; }
   busy.add(id);
   try {
     const { error } = await sb.from('tasks').delete().eq('id', id);
     if (error) throw error;
     tasks = tasks.filter((t) => t.id !== id);
-    pendingDelete = null;
-    logEvent('task_deleted', { task_id: id }, !!(task && task.is_demo));
-    toast('Задача удалена', 'ok');
+    logEvent('task_deleted', { task_id: id }, !!task.is_demo);
     if (editingId === id) resetTaskForm();
     else render();
+    toast(`Задача «${task.title}» удалена`, 'ok', { label: 'Отменить', run: () => restoreTask(task) });
   } catch (error) {
     toast('Не удалось удалить задачу. Проверьте связь.', 'err');
     logEvent('save_failed', { what: 'task_delete', message: String(error.message || error) });
   } finally {
     busy.delete(id);
+  }
+}
+
+/** «Отменить» после удаления: вставляем удалённую строку обратно. */
+async function restoreTask(task) {
+  if (!navigator.onLine) { toast('Нет интернета — вернуть задачу не получится.', 'err'); return; }
+  try {
+    const { data, error } = await sb.from('tasks').insert({ ...task }).select().single();
+    if (error) throw error;
+    tasks.push(data);
+    logEvent('task_restored', { task_id: data.id }, !!data.is_demo);
+    toast('Задача возвращена', 'ok');
+    render();
+  } catch (error) {
+    // например, её работу успели удалить — тогда вернуть задачу некуда
+    toast('Не удалось вернуть задачу.', 'err');
+    logEvent('save_failed', { what: 'task_restore', message: String(error.message || error) });
   }
 }
 
@@ -735,7 +891,6 @@ function overdueTasks(todayIso = iso(new Date())) {
 function taskItem(t, dayIso) {
   const job = jobById(t.job_id);
   const title = esc(t.title);
-  const confirming = pendingDelete === `task:${t.id}`;
   const dueHere = t.deadline === dayIso;
   const tagsHtml = (dueHere ? '<span class="tag deadline" title="Срок сдачи — в этот день">день сдачи</span>' : '')
     + (t.is_demo ? '<span class="tag demo">демо</span>' : '');
@@ -751,14 +906,9 @@ function taskItem(t, dayIso) {
               aria-label="${t.done ? 'Вернуть в работу' : 'Отметить выполненной'}: ${title}">${t.done ? '↺' : '✓'}<span class="lbl"> ${t.done ? 'Вернуть' : 'Выполнено'}</span></button>
       <button class="btn small ghost icon" data-edit="${t.id}" title="Изменить или перенести"
               aria-label="Изменить: ${title}">✎<span class="lbl"> Изменить</span></button>
-      <button class="btn small ghost danger icon" data-del="${t.id}" title="Удалить"
+      <button class="btn small ghost danger icon" data-del="${t.id}" title="Удалить (можно отменить)"
               aria-label="Удалить: ${title}">✕<span class="lbl"> Удалить</span></button>
     </div>
-    ${confirming ? `<div class="confirm">Удалить задачу «${title}»?
-      <div class="row">
-        <button class="btn small danger" data-del-yes="${t.id}">Да, удалить</button>
-        <button class="btn small ghost" data-cancel-del="1">Отмена</button>
-      </div></div>` : ''}
   </li>`;
 }
 
@@ -819,6 +969,8 @@ function renderWeek() {
     }
 
     return `<article class="day ${dayIso === todayIso ? 'today' : ''} ${overload ? 'overload' : ''} ${dayIso < todayIso ? 'past' : ''}">
+      ${dayIso >= todayIso ? `<button class="btn ghost day-add" data-add-day="${dayIso}" title="Добавить задачу на этот день"
+          aria-label="Добавить задачу на ${WEEKDAYS[i]}, ${humanDate(dayIso)}">+</button>` : ''}
       <div class="day-head">
         <span class="day-name">${cap(WEEKDAYS[i])}, ${d.getDate()} ${MONTHS[d.getMonth()]}</span>
         <span class="day-hours">${hours ? fmtHours(hours) : 'свободно'}${doneHours ? ` · сделано ${fmtHours(doneHours)}` : ''}</span>
@@ -989,7 +1141,13 @@ function bindEvents() {
   $('jobForm').addEventListener('submit', addJob);
   $('taskForm').addEventListener('submit', submitTask);
   $('taskCancel').addEventListener('click', resetTaskForm);
-  $('taskDeadline').addEventListener('change', syncPlanMax);
+  $('taskDeadline').addEventListener('change', () => { syncPlanMax(); syncChips(); });
+  $('taskPlan').addEventListener('change', syncChips);
+  $('taskHours').addEventListener('input', syncChips);
+  $('taskJob').addEventListener('change', fillHours);
+  $('toast').addEventListener('click', (event) => {
+    if (event.target.closest('[data-toast-action]')) runToastAction();
+  });
 
   $('seedDemo').addEventListener('click', seedDemo);
   $('clearDemo').addEventListener('click', clearDemo);
@@ -1003,11 +1161,13 @@ function bindEvents() {
     const el = event.target.closest('button');
     if (!el) return;
     const d = el.dataset;
-    if (d.done) toggleDone(d.done);
+    if (d.when) pickDate(d.dateFor, d.when);
+    else if (d.hours) pickHours(d.hours);
+    else if (d.addDay) addOnDay(d.addDay);
+    else if (d.done) toggleDone(d.done);
     else if (d.move) moveTask(d.move, d.to, d.reason || 'manual');
     else if (d.edit) startEdit(d.edit);
-    else if (d.del) { pendingDelete = `task:${d.del}`; render(); }
-    else if (d.delYes) deleteTask(d.delYes);
+    else if (d.del) deleteTask(d.del);
     else if (d.delJob) { pendingDelete = `job:${d.delJob}`; render(); }
     else if (d.delJobYes) deleteJob(d.delJobYes);
     else if (d.cancelDel) { pendingDelete = null; render(); }

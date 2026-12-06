@@ -78,16 +78,38 @@
               <select id="taskJob"></select>
             </label>
             <div class="two">
-              <label>Срок сдачи
-                <input type="date" id="taskDeadline">
-              </label>
-              <label>Когда делаю
-                <input type="date" id="taskPlan">
-              </label>
+              <div>
+                <label>Срок сдачи
+                  <input type="date" id="taskDeadline">
+                </label>
+                <div class="chips" role="group" aria-label="Быстро выбрать срок сдачи">
+                  <button type="button" class="chip" data-date-for="taskDeadline" data-when="today">сегодня</button>
+                  <button type="button" class="chip" data-date-for="taskDeadline" data-when="tomorrow">завтра</button>
+                  <button type="button" class="chip" data-date-for="taskDeadline" data-when="fri">пт</button>
+                  <button type="button" class="chip" data-date-for="taskDeadline" data-when="mon">пн</button>
+                </div>
+              </div>
+              <div>
+                <label>Когда делаю
+                  <input type="date" id="taskPlan">
+                </label>
+                <div class="chips" role="group" aria-label="Быстро выбрать день работы">
+                  <button type="button" class="chip" data-date-for="taskPlan" data-when="today">сегодня</button>
+                  <button type="button" class="chip" data-date-for="taskPlan" data-when="tomorrow">завтра</button>
+                  <button type="button" class="chip" data-date-for="taskPlan" data-when="fri">пт</button>
+                  <button type="button" class="chip" data-date-for="taskPlan" data-when="mon">пн</button>
+                </div>
+              </div>
             </div>
             <label>Сколько часов займёт
-              <input type="number" id="taskHours" min="0.5" max="24" step="0.5" placeholder="2">
+              <input type="number" id="taskHours" min="0.5" max="24" step="0.5" inputmode="decimal">
             </label>
+            <div class="chips" role="group" aria-label="Быстро выбрать часы">
+              <button type="button" class="chip" data-hours="0.5">0,5 ч</button>
+              <button type="button" class="chip" data-hours="1">1 ч</button>
+              <button type="button" class="chip" data-hours="2">2 ч</button>
+              <button type="button" class="chip" data-hours="4">4 ч</button>
+            </div>
             <p id="taskError" class="field-error" role="alert"></p>
             <div class="row">
               <button type="submit" class="btn primary" id="taskSubmit">Добавить задачу</button>

@@ -19,6 +19,8 @@ src += `
   submitTask, startEdit, resetTaskForm, onSignedIn, toggleDone,
   setSb: v => { sb = v; }, setUser: v => { user = v; }, getUser: () => user,
   getTasks: () => tasks, getEditing: () => editingId,
+  quickDate, pickDate, pickHours, fillHours, defaultHours, rememberHours, addOnDay,
+  deleteTask, runToastAction,
 };`;
 
 // ------- поддельный DOM -------
@@ -267,6 +269,7 @@ function makeSb(db, hook) {
           if (q.op === 'select') r = { data: db[table].slice(), error: null };
           if (q.op === 'insert') { const rows = (Array.isArray(q.payload) ? q.payload : [q.payload]).map(x => ({ id: 'r' + Math.random(), done: false, ...x }));
             db[table].push(...rows); r = { data: q.single ? rows[0] : rows, error: null }; }
+          if (q.op === 'delete') { db[table] = db[table].filter(x => !q.filters.every(([k, v]) => x[k] === v)); r = { data: null, error: null }; }
           if (q.op === 'update') { const hit = db[table].filter(x => q.filters.every(([k, v]) => x[k] === v));
             hit.forEach(x => Object.assign(x, q.payload)); r = { data: q.single ? { ...hit[0] } : hit, error: null }; }
         }
@@ -317,8 +320,8 @@ ok('ответ потерялся → понятная ошибка, форма 
 await T.submitTask(ev);
 ok('повторное нажатие отправило ТОТ ЖЕ client_request_id', seenIds.length === 2 && seenIds[0] === seenIds[1], JSON.stringify(seenIds));
 ok('в базе одна задача, а не две', db.tasks.length === 1, String(db.tasks.length));
-ok('человеку сказали, что задача уже сохранена', document.getElementById('toast').textContent.includes('уже сохранена'),
-   document.getElementById('toast').textContent);
+ok('человеку сказали, что задача уже сохранена', document.getElementById('toast').innerHTML.includes('уже сохранена'),
+   document.getElementById('toast').innerHTML);
 fill('Отчёт'); await T.submitTask(ev);
 ok('новая задача после успешной — уже с новым id', seenIds[2] && seenIds[2] !== seenIds[0]);
 
@@ -358,6 +361,74 @@ const realUUID = ctx.crypto.randomUUID; delete ctx.crypto.randomUUID;
 const fallback = T.newRequestId(); ctx.crypto.randomUUID = realUUID;
 ok('без crypto.randomUUID (старые iPhone) id всё равно настоящий UUID v4',
    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(fallback), fallback);
+
+console.log('\n=== Быстрые кнопки дат и часов ===');
+const at = (y, m, d) => new Date(y, m - 1, d);
+ok('«пт» из среды 9.12 → пятница 11.12', T.quickDate('fri', at(2026, 12, 9)) === '2026-12-11');
+ok('«пт» в саму пятницу → сегодня', T.quickDate('fri', at(2026, 12, 11)) === '2026-12-11');
+ok('«пт» из субботы → следующая пятница 18.12', T.quickDate('fri', at(2026, 12, 12)) === '2026-12-18');
+ok('«пн» из воскресенья 6.12 → завтра, 7.12', T.quickDate('mon', at(2026, 12, 6)) === '2026-12-07');
+ok('«пн» из понедельника → через неделю', T.quickDate('mon', at(2026, 12, 7)) === '2026-12-14');
+ok('«завтра» 31.12 → 1.01 следующего года', T.quickDate('tomorrow', at(2026, 12, 31)) === '2027-01-01');
+T.resetTaskForm();
+document.getElementById('taskPlan').value = '2099-01-01';
+T.pickDate('taskDeadline', 'today');
+ok('срок кнопкой поставили раньше дня работы → день работы сдвинулся на срок',
+   document.getElementById('taskPlan').value === document.getElementById('taskDeadline').value
+   && document.getElementById('taskDeadline').value === T.iso(new Date()),
+   document.getElementById('taskPlan').value);
+ok('в календаре дня работы нельзя выбрать дату позже срока', document.getElementById('taskPlan').max === T.iso(new Date()));
+
+console.log('\n=== Часы запоминаются по работе ===');
+storage.clear();
+const hoursEl = document.getElementById('taskHours'), jobEl = document.getElementById('taskJob');
+jobEl.value = 'jA'; hoursEl.value = ''; T.fillHours();
+ok('у работы без истории подставляется 1 ч (раньше поле было пустым → ошибка)', hoursEl.value === '1', hoursEl.value);
+T.rememberHours('jB', 2.5);
+jobEl.value = 'jB'; T.fillHours();
+ok('сменили работу → подставились её обычные 2,5 ч', hoursEl.value === '2.5', hoursEl.value);
+hoursEl.value = '3';
+jobEl.value = 'jA'; T.fillHours();
+ok('то, что человек ввёл сам, не перезаписывается', hoursEl.value === '3', hoursEl.value);
+T.pickHours('4'); jobEl.value = 'jB'; T.fillHours();
+ok('выбранное кнопкой тоже не перезаписывается', hoursEl.value === '4', hoursEl.value);
+
+console.log('\n=== Кнопка «+» в дне и откуда пришла задача ===');
+db = { jobs: [{ id: 'j1', name: 'Студия', color: '#000' }], tasks: [], events: [] };
+T.setSb(makeSb(db)); T.setUser({ id: 'u1' }); T.setJobs(db.jobs); T.setTasks([]);
+T.resetTaskForm();
+T.setWeek(monF); T.renderWeek();
+ok('у всех дней будущей недели есть «+»', (document.getElementById('week').innerHTML.match(/data-add-day=/g) || []).length === 7);
+T.setWeek(T.addDays(T.mondayOf(new Date()), -7)); T.renderWeek();
+ok('у прошедших дней «+» нет', !document.getElementById('week').innerHTML.includes('data-add-day='));
+document.getElementById('taskDeadline').value = T.iso(new Date());
+T.addOnDay(Df(3));
+ok('«+» в четверге: день работы = четверг, срок подтянут до четверга',
+   document.getElementById('taskPlan').value === Df(3) && document.getElementById('taskDeadline').value === Df(3));
+document.getElementById('taskTitle').value = 'С плюса'; jobEl.value = 'j1'; hoursEl.value = '1.5';
+await T.submitTask(ev);
+const created = db.events.find(e => e.name === 'task_created');
+ok('в событии task_created записано source = day_plus', created && created.props.source === 'day_plus', JSON.stringify(created && created.props));
+ok('после сохранения часы этой работы запомнились (1,5 ч)', T.defaultHours('j1') === 1.5, T.defaultHours('j1'));
+fill('Ещё одна');                                  // следующая задача — обычным вводом
+await T.submitTask(ev);
+ok('следующая задача после неё записана с source = form', db.events.filter(e => e.name === 'task_created')[1]?.props.source === 'form');
+
+console.log('\n=== Удаление с «Отменить» ===');
+db = { jobs: [{ id: 'j1', name: 'Студия', color: '#000' }], events: [],
+  tasks: [{ id: 'x1', job_id: 'j1', title: '<img src=x>', plan_date: Df(1), deadline: Df(2), hours: 1, done: false, client_request_id: 'c1' }] };
+T.setSb(makeSb(db)); T.setJobs(db.jobs); T.setTasks(db.tasks.map(x => ({ ...x })));
+await T.deleteTask('x1');
+ok('задача удалилась сразу, без вопроса', db.tasks.length === 0 && T.getTasks().length === 0);
+const th = document.getElementById('toast').innerHTML;
+ok('в сообщении есть кнопка «Отменить»', th.includes('data-toast-action') && th.includes('Отменить'), th);
+ok('название в сообщении экранировано', th.includes('&lt;img') && !th.includes('<img'));
+await T.runToastAction();
+ok('«Отменить» вернул ту же задачу с тем же id', db.tasks.length === 1 && db.tasks[0].id === 'x1'
+   && T.getTasks().some(x => x.id === 'x1'), JSON.stringify(db.tasks));
+ok('записано событие task_restored', db.events.some(e => e.name === 'task_restored'));
+await T.runToastAction();
+ok('повторное нажатие ничего не делает (дубля нет)', db.tasks.length === 1);
 
 console.log('\n=== Панель метрик: защита от чужого HTML ===');
 const dsrc = fs.readFileSync(fileURLToPath(new URL('./dashboard.js', import.meta.url)), 'utf8')
