@@ -40,6 +40,24 @@ create table if not exists public.events (
   created_at  timestamptz not null default now()
 );
 
+-- 1а. Карточка работы (добавлено 6 декабря 2026): заметки и оплата.
+--     Если база уже создана по старой версии файла — достаточно выполнить только этот блок.
+--     Зарплату видит только хозяин работы (RLS ниже), в панель метрик она не попадает.
+alter table public.jobs add column if not exists notes      text check (char_length(notes) <= 1000);
+alter table public.jobs add column if not exists pay_type   text check (pay_type in ('month', 'hour', 'project'));
+alter table public.jobs add column if not exists pay_amount numeric(12,2)
+  check (pay_amount >= 0 and pay_amount <= 100000000);
+notify pgrst, 'reload schema';   -- чтобы REST API Supabase сразу увидел новые колонки
+
+-- 1б. Оплата «за результат» (добавлено 6 декабря 2026): сумма пишется у каждой задачи.
+--     Если блок 1а уже выполняли — выполните только этот блок. Повторный запуск ничего не ломает.
+alter table public.jobs drop constraint if exists jobs_pay_type_check;
+alter table public.jobs add constraint jobs_pay_type_check
+  check (pay_type in ('month', 'hour', 'project'));        -- оклад / ставка за час / за результат
+alter table public.tasks add column if not exists price numeric(12,2)
+  check (price >= 0 and price <= 100000000);               -- оплата за задачу (у работ «за результат»)
+notify pgrst, 'reload schema';
+
 create index if not exists tasks_user_plan_idx on public.tasks (user_id, plan_date);
 create index if not exists events_name_idx     on public.events (name, created_at);
 

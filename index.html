@@ -7,10 +7,10 @@
   <meta name="description" content="Неделя задач со всех работ сразу: видно перегруженные дни и совпадающие дедлайны разных работодателей.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f7cff'/%3E%3Crect x='7' y='8' width='8' height='16' rx='2' fill='white'/%3E%3Crect x='17' y='8' width='8' height='16' rx='2' fill='white' fill-opacity='.55'/%3E%3C/svg%3E">
   <meta name="theme-color" content="#4f7cff">
-  <!-- ?v=4 — номер версии файлов. GitHub Pages разрешает браузеру 10 минут хранить файлы в кеше,
+  <!-- ?v=5 — номер версии файлов. GitHub Pages разрешает браузеру 10 минут хранить файлы в кеше,
        и без номера после публикации можно получить новый HTML со старыми скриптами (кнопки не работают).
        Поменяли style.css / app.js / dashboard.js / config.js — увеличьте число здесь и в другом .html. -->
-  <link rel="stylesheet" href="style.css?v=4">
+  <link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
   <header class="topbar">
@@ -61,7 +61,9 @@
         <!-- Работы -->
         <section class="card">
           <h2>Мои работы</h2>
+          <p class="muted small">Нажмите на работу — на неделе останутся только её задачи. ✎ — карточка: название, цвет, оплата, заметки.</p>
           <ul id="jobsList" class="jobs"></ul>
+          <div id="moneyTotal" class="money hidden" aria-live="polite"></div>
           <form id="jobForm" class="inline-form" novalidate>
             <input type="text" id="jobName" placeholder="Напр.: Студия, Клиент А" maxlength="40">
             <input type="color" id="jobColor" value="#4f7cff" title="Цвет работы">
@@ -73,6 +75,15 @@
         <!-- Задача -->
         <section class="card" id="taskCard">
           <h2 id="taskFormTitle">Новая задача</h2>
+          <!-- Быстрый ввод: одна строка разбирается в поля формы ниже -->
+          <form id="quickForm" class="quick" novalidate>
+            <label>Одной строкой
+              <input type="text" id="quickLine" maxlength="200" autocomplete="off"
+                     placeholder="Отчёт до пт 3ч #Клиент" aria-describedby="quickPreview">
+            </label>
+            <p id="quickPreview" class="quick-preview small" aria-live="polite"></p>
+          </form>
+          <p class="or muted small">или по полям</p>
           <form id="taskForm" novalidate>
             <label>Что сделать
               <input type="text" id="taskTitle" maxlength="120" placeholder="Напр.: Отчёт по рекламе для клиента">
@@ -113,6 +124,13 @@
               <button type="button" class="chip" data-hours="2">2 ч</button>
               <button type="button" class="chip" data-hours="4">4 ч</button>
             </div>
+            <!-- Только для работ с оплатой «за результат»: показывает/прячет app.js -->
+            <div id="priceBox" class="hidden">
+              <label>Оплата за задачу, ₽ <span class="muted">— необязательно</span>
+                <input type="number" id="taskPrice" min="0" step="100" inputmode="decimal" placeholder="Напр.: 5000">
+              </label>
+              <div class="chips" id="priceChips" role="group" aria-label="Обычная цена"></div>
+            </div>
             <p id="taskError" class="field-error" role="alert"></p>
             <div class="row">
               <button type="submit" class="btn primary" id="taskSubmit">Добавить задачу</button>
@@ -138,6 +156,8 @@
           <button class="btn small ghost" id="nextWeek" aria-label="Следующая неделя">→</button>
           <button class="btn small ghost" id="todayWeek">Сегодня</button>
         </div>
+        <div id="filterBar" class="filter-bar hidden" aria-live="polite"></div>
+        <p class="muted small drag-tip">Задачу можно перетащить мышью на другой день.</p>
         <div id="week" class="week"></div>
       </section>
     </div>
@@ -146,7 +166,7 @@
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script src="config.js?v=4"></script>
-  <script src="app.js?v=4"></script>
+  <script src="config.js?v=5"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>

@@ -85,7 +85,7 @@ h3 { font-size: 14px; margin: 0 0 6px; }
 label { display: block; margin-bottom: 10px; font-size: 13px; color: var(--muted); }
 
 input[type="text"], input[type="email"], input[type="password"],
-input[type="date"], input[type="number"], select {
+input[type="date"], input[type="number"], select, textarea {
   width: 100%;
   margin-top: 4px;
   padding: 9px 10px;
@@ -98,7 +98,7 @@ input[type="date"], input[type="number"], select {
   min-height: 40px;
   min-width: 0;                 /* поле даты иначе не сжимается и вылезает за карточку */
 }
-input:focus, select:focus, button:focus-visible {
+input:focus, select:focus, textarea:focus, button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
   border-color: var(--accent);
@@ -178,7 +178,52 @@ input[aria-invalid="true"] { border-color: var(--danger); background: #fffafb; }
 }
 .jobs li:last-child { border-bottom: 0; }
 .dot { width: 11px; height: 11px; border-radius: 50%; flex: none; }
-.jobs .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.jobs .name { min-width: 0; overflow-wrap: anywhere; color: var(--text); }
+.jobs li.job.active { background: #f4f7ff; box-shadow: inset 3px 0 0 var(--accent); padding-left: 6px; border-radius: 6px; }
+.job-main {                                   /* вся строка работы — кнопка фильтра */
+  flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 1px;
+  background: none; border: 0; padding: 2px 0; font: inherit; text-align: left; cursor: pointer;
+}
+.job-main:hover .name { color: var(--accent-dark); text-decoration: underline; }
+.job-sub { font-size: 12px; color: var(--muted); }
+.job-notes {
+  font-size: 12px; color: var(--muted); font-style: italic; max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.jobs .btn.icon { min-width: 30px; padding: 3px 7px; }
+.jobs li.job-editor { display: block; padding: 10px; margin: 4px 0 8px;
+  background: #f8f9fc; border: 1px solid var(--line); border-radius: 10px; }
+.job-editor .inline-form { margin: 0 0 10px; }
+.job-editor input[type="text"] { flex: 1; min-width: 0; }
+.job-editor textarea { resize: vertical; min-height: 64px; font: inherit; line-height: 1.4; }
+.job-editor .insight { margin: -2px 0 8px; color: var(--accent-dark); }
+.job-editor .pay-help { margin: -4px 0 10px; line-height: 1.4; }
+.job-editor .field-error:empty { display: none; }
+.job-editor .row + .muted { margin: 8px 0 0; }
+.money {
+  margin-top: 8px; padding: 8px 10px; border-radius: 9px;
+  background: #effaf4; border: 1px solid #bfe3cf; color: var(--ok);
+  display: flex; flex-direction: column; gap: 2px;
+}
+.money b { font-size: 15px; }
+
+/* ввод одной строкой */
+.quick { margin-bottom: 2px; }
+.quick label { margin-bottom: 4px; color: var(--text); font-weight: 600; }
+.quick-preview { margin: 0 0 6px; color: var(--muted); line-height: 1.45; min-height: 2.9em; }
+.quick-preview i { font-style: normal; background: #f2f4f8; padding: 0 4px; border-radius: 4px; color: var(--text); }
+.quick-preview .warn { color: var(--danger); font-weight: 600; }
+.or { display: flex; align-items: center; gap: 8px; margin: 4px 0 10px; }
+.or::before, .or::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+
+/* плашка «показана только одна работа» */
+.filter-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin-bottom: 10px; padding: 8px 12px; border-radius: 10px;
+  background: #f4f7ff; border: 1px solid #d2ddfb; font-size: 13px;
+}
+.filter-bar > span:nth-child(2) { flex: 1; min-width: 200px; }
+.drag-tip { margin: -6px 0 10px; }
 
 /* ----------------------------- Неделя ----------------------------- */
 .week-head {
@@ -223,6 +268,7 @@ input[aria-invalid="true"] { border-color: var(--danger); background: #fffafb; }
 .tag.demo     { background: #eef1f6; color: var(--muted); border-color: var(--line); }
 .tag.deadline { background: #eef3ff; color: var(--accent-dark); border-color: #d2ddfb; }
 .tag.late     { background: var(--danger-bg); color: var(--danger); border-color: #f3c6ce; }
+.tag.money    { background: #effaf4; color: var(--ok); border-color: #bfe3cf; }
 
 .tasks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 
@@ -240,17 +286,34 @@ input[aria-invalid="true"] { border-color: var(--danger); background: #fffafb; }
 .task-title { font-size: 13px; font-weight: 600; overflow-wrap: break-word; hyphens: auto; }
 .task-job { font-size: 11px; color: var(--muted); overflow-wrap: break-word; hyphens: auto; }
 .task-meta { font-size: 11px; color: var(--muted); margin-top: 2px; }
-.task-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.task-tags { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px; margin-top: 4px; }
 .task-actions { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 6px; }
 .task-actions .btn { padding: 3px 7px; min-height: 28px; font-size: 12px; }
 .task-actions .btn.icon { min-width: 30px; }
 .btn.icon.ok { color: var(--ok); border-color: #bfe3cf; }
 .lbl { display: none; }              /* подписи к значкам — только на узких экранах, см. ниже */
 
-/* полоска загрузки дня */
-.load { height: 4px; background: #eceff4; border-radius: 999px; overflow: hidden; }
-.load span { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
-.load.over span { background: var(--warn); }
+/* полоска загрузки дня: куски цветов работ; при перегрузе красная черта — граница 8 ч */
+.load { position: relative; display: flex; height: 6px; background: #eceff4; border-radius: 999px; overflow: hidden; }
+.load span { display: block; height: 100%; flex: none; }
+.load span + span { box-shadow: inset 1px 0 0 #fff; }
+.load .limit { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--danger); }
+
+/* перенос задач: перетаскивание и «Перенести на…» */
+.task[draggable="true"] { cursor: grab; }
+.task[draggable="true"]:active { cursor: grabbing; }
+.day.drop-ok { outline: 2px dashed #9db5ff; outline-offset: -2px; }
+.day.drop-no { opacity: .55; }
+.day.drop-hover { outline: 2px solid var(--accent); background: #f4f7ff; }
+.picker {
+  margin-top: 6px; padding: 7px; border-radius: 8px;
+  background: #f4f7ff; border: 1px solid #d2ddfb; cursor: default;
+}
+.picker-title { font-size: 12px; font-weight: 600; margin-bottom: 4px; }
+.picker-days { display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px; }
+.picker .chip { text-align: left; border-radius: 7px; }
+.picker .chip:disabled { opacity: .45; cursor: not-allowed; text-decoration: line-through; }
+.picker p { margin: 0 0 6px; color: var(--warn); }
 
 /* «Сдать в этот день» при конфликте и подсказка при перегрузе */
 .due, .hint { font-size: 11.5px; line-height: 1.4; border-radius: 8px; padding: 6px 7px; }
@@ -328,6 +391,16 @@ table.events th, table.events td { text-align: left; padding: 5px 8px; border-bo
   .side > .card { margin-bottom: 0; }
   .week-wrap { grid-column: 1 / -1; order: 3; }
   .demo-card { grid-column: 1 / -1; order: 4; }
+}
+
+.nw { white-space: nowrap; }
+
+@media (hover: none), (pointer: coarse) {
+  .drag-tip { display: none; }                 /* на телефоне перетаскивания нет — есть кнопка ⇄ */
+}
+/* широкий экран с мышью: переносят перетаскиванием, а ⇄ не влезает четвёртой кнопкой в узкую колонку дня */
+@media (min-width: 1280px) and (hover: hover) and (pointer: fine) {
+  .week .move-btn { display: none; }
 }
 
 @media (max-width: 900px) {

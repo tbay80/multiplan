@@ -32,12 +32,18 @@ let pendingRequest = null; // { key, id } — client_request_id для теку�
 let autoHours = null;     // часы, подставленные автоматически (пока человек их не трогал)
 let entrySource = 'form'; // откуда начали задачу: 'form' или 'day_plus' (кнопка «+» в дне)
 let quickPicks = 0;       // сколько раз в этой задаче нажали быстрые кнопки дат и часов
+let editingJobId = null;  // работа, открытая в карточке (название, цвет, оплата, заметки)
+let jobFilter = null;     // работа, по которой отфильтрована неделя (null — все работы)
+let movePickId = null;    // задача, у которой открыт выбор дня «Перенести на…»
+let dragId = null;        // задача, которую сейчас тащат мышью
 
 const $ = (id) => document.getElementById(id);
 
 /* ============================ 1. Утилиты ============================ */
 
 const WEEKDAYS = ['понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье'];
+const MONTHS_IN = ['январе', 'феврале', 'марте', 'апреле', 'мае', 'июне',
+  'июле', 'августе', 'сентябре', 'октябре', 'ноябре', 'декабре'];
 const MONTHS = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня',
   'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
 
@@ -304,6 +310,9 @@ function onSignedOut() {
   editingId = null;
   pendingDelete = null;
   pendingRequest = null;
+  editingJobId = null;
+  jobFilter = null;
+  movePickId = null;
   $('taskForm').reset();         // следующий, кто войдёт на этом устройстве, не увидит чужой черновик
   $('userEmail').textContent = '';
   $('logoutBtn').classList.add('hidden');
@@ -339,6 +348,232 @@ function jobById(id) { return jobs.find((j) => j.id === id) || null; }
 function jobName(job) { return job ? job.name : 'работа удалена'; }
 function jobColor(job) { return job ? job.color : '#9aa3b2'; }
 
+function weekIsoDays() {
+  return weekStart ? Array.from({ length: 7 }, (_, i) => iso(addDays(weekStart, i))) : [];
+}
+
+/** Часы невыполненных задач работы на показанной неделе — «сколько я отдаю этой работе». */
+function weekHoursOfJob(jobId) {
+  const days = weekIsoDays();
+  return tasks.filter((t) => t.job_id === jobId && !t.done && days.includes(t.plan_date))
+    .reduce((s, t) => s + Number(t.hours), 0);
+}
+
+/** Все часы задач работы (и сделанных, и запланированных) в календарном месяце даты now. */
+function monthHoursOfJob(jobId, now = new Date()) {
+  const month = iso(now).slice(0, 7);           // "2026-12"
+  return tasks.filter((t) => t.job_id === jobId && String(t.plan_date).slice(0, 7) === month)
+    .reduce((s, t) => s + Number(t.hours), 0);
+}
+
+function fmtMoney(n) {
+  return `${Math.round(n).toLocaleString('ru-RU')}\u00a0₽`;      // неразрывный пробел: «₽» не уедет на новую строку
+}
+
+/** Оплата работы одной строкой: «80 000 ₽/мес», «1 500 ₽/ч», «за результат»; пусто, если не указана. */
+function payText(job) {
+  if (!job || !job.pay_type) return '';
+  const amount = Number(job.pay_amount);
+  if (job.pay_type === 'project') return amount > 0 ? `за результат, обычно ${fmtMoney(amount)}` : 'за результат';
+  if (!(amount > 0)) return '';
+  return job.pay_type === 'hour' ? `${fmtMoney(amount)}/ч` : `${fmtMoney(amount)}/мес`;
+}
+
+/** Работа «за результат»: деньги за задачу пишутся у самой задачи. */
+function isProjectJob(job) { return !!job && job.pay_type === 'project'; }
+
+/**
+ * Работа «за результат» в месяце: задачи с суммой, у которых СРОК СДАЧИ в этом месяце
+ * (за результат платят, когда его сдали, а не когда над ним сидели).
+ * total — все суммы, done — суммы уже сделанных задач, hours — их часы.
+ */
+function projectStats(jobId, now = new Date()) {
+  const month = iso(now).slice(0, 7);
+  const list = tasks.filter((t) => t.job_id === jobId && Number(t.price) > 0
+    && String(t.deadline).slice(0, 7) === month);
+  const sum = (arr, k) => arr.reduce((s, t) => s + Number(t[k]), 0);
+  return { count: list.length, total: sum(list, 'price'), done: sum(list.filter((t) => t.done), 'price'),
+    hours: sum(list, 'hours') };
+}
+
+/**
+ * Деньги за месяц по всем работам: оклады целиком + почасовые ставки × часы задач этого месяца
+ * (и сделанных, и запланированных) + суммы задач «за результат» со сроком в этом месяце.
+ * null — если оплата не указана ни у одной работы.
+ */
+function monthMoney(now = new Date()) {
+  let fixed = 0, hourly = 0, project = 0, projectDone = 0, hasProject = false, any = false;
+  jobs.forEach((j) => {
+    if (isProjectJob(j)) {
+      const st = projectStats(j.id, now);
+      any = true; hasProject = true;
+      project += st.total; projectDone += st.done;
+      return;
+    }
+    const amount = Number(j.pay_amount);
+    if (!j.pay_type || !(amount > 0)) return;
+    any = true;
+    if (j.pay_type === 'month') fixed += amount;
+    else hourly += amount * monthHoursOfJob(j.id, now);
+  });
+  return any ? { total: fixed + hourly + project, fixed, hourly, project, projectDone, hasProject } : null;
+}
+
+/**
+ * Сколько выходит за час: по окладу — оклад ÷ часы задач месяца;
+ * «за результат» — суммы задач ÷ их часы. У почасовой ставки это и есть ставка.
+ */
+function effectiveRate(job, now = new Date()) {
+  if (isProjectJob(job)) {
+    const st = projectStats(job.id, now);
+    return st.hours ? st.total / st.hours : null;
+  }
+  if (!job || job.pay_type !== 'month' || !(Number(job.pay_amount) > 0)) return null;
+  const h = monthHoursOfJob(job.id, now);
+  return h ? Number(job.pay_amount) / h : null;
+}
+
+/** Проверка карточки работы. Возвращает { row } или { error, field }. */
+function validateJob(v, id) {
+  const name = String(v.name || '').trim();
+  if (!name) return { error: 'Введите название работы.', field: 'name' };
+  if (jobs.some((j) => j.id !== id && j.name.toLowerCase() === name.toLowerCase())) {
+    return { error: 'Работа с таким названием уже есть.', field: 'name' };
+  }
+  const payType = ['month', 'hour', 'project'].includes(v.pay_type) ? v.pay_type : null;
+  let amount = null;
+  const raw = String(v.pay_amount == null ? '' : v.pay_amount).replace(/\s/g, '').replace(',', '.');
+  // у «за результат» сумма в карточке необязательна: это лишь обычная цена, точная — у каждой задачи
+  if (payType && !(payType === 'project' && !raw)) {
+    amount = Number(raw);
+    if (!raw || !Number.isFinite(amount) || amount <= 0) {
+      const what = { hour: 'Укажите ставку за час — число больше 0.', month: 'Укажите оклад в месяц — число больше 0.',
+        project: 'Обычная цена — число больше 0 (или оставьте поле пустым).' };
+      return { error: what[payType], field: 'pay_amount' };
+    }
+    if (amount > 100000000) return { error: 'Слишком большая сумма — проверьте, нет ли лишних нулей.', field: 'pay_amount' };
+    amount = Math.round(amount * 100) / 100;
+  }
+  const notes = String(v.notes || '').trim();
+  if (notes.length > 1000) return { error: 'Заметки — не больше 1000 символов.', field: 'notes' };
+  return { row: { name, color: v.color || '#4f7cff', notes: notes || null,
+    pay_type: payType, pay_amount: payType ? amount : null } };
+}
+
+/** В базе ещё нет новых колонок (не выполнен SQL из README)? */
+function isMissingColumn(error) {
+  const m = String((error && error.message) || '');
+  return !!error && (error.code === 'PGRST204' || error.code === '42703'
+    || (/column/i.test(m) && /(pay_type|pay_amount|notes|price)/.test(m)));
+}
+
+/** Карточка работы: название, цвет, оплата, заметки. Показывается под строкой работы. */
+function jobEditor(j) {
+  const monthName = MONTHS_IN[new Date().getMonth()];
+  const monthH = monthHoursOfJob(j.id);
+  const rate = effectiveRate(j);
+  let insight = '';
+  if (j.pay_type === 'month' && rate) {
+    insight = `В ${monthName} по задачам ${fmtHours(monthH)} → ≈ ${fmtMoney(rate)} за час.`;
+  } else if (j.pay_type === 'hour' && Number(j.pay_amount) > 0) {
+    insight = `В ${monthName} по задачам ${fmtHours(monthH)} → ≈ ${fmtMoney(Number(j.pay_amount) * monthH)}.`;
+  } else if (isProjectJob(j)) {
+    const st = projectStats(j.id);
+    insight = st.count
+      ? `В ${monthName} сдать ${st.count} ${plural(st.count, 'задачу', 'задачи', 'задач')} на ${fmtMoney(st.total)}`
+        + `${st.done ? `, уже сделано на ${fmtMoney(st.done)}` : ''}`
+        + `${st.hours ? `; по часам выходит ≈ ${fmtMoney(st.total / st.hours)} за час` : ''}.`
+      : `В ${monthName} задач с суммой пока нет. Сумму пишите у задачи — поле «Оплата за задачу» появится в форме.`;
+  }
+  const opt = (value, label) => `<option value="${value}" ${(j.pay_type || '') === value ? 'selected' : ''}>${label}</option>`;
+  return `<li class="job-editor">
+    <form data-job-form="${j.id}" novalidate>
+      <div class="inline-form">
+        <input type="text" name="name" maxlength="40" value="${esc(j.name)}" aria-label="Название работы">
+        <input type="color" name="color" value="${esc(j.color)}" title="Цвет работы" aria-label="Цвет работы">
+      </div>
+      <div class="two">
+        <label>Оплата
+          <select name="pay_type">${opt('', 'не указана')}${opt('month', 'оклад в месяц')}${opt('hour', 'ставка за час')}${opt('project', 'за результат')}</select>
+        </label>
+        <label>Сумма, ₽
+          <input type="number" name="pay_amount" min="0" step="100" inputmode="decimal"
+                 value="${j.pay_amount != null ? esc(j.pay_amount) : ''}">
+        </label>
+      </div>
+      <p class="muted small pay-help"><b>За результат</b> — сумма пишется у каждой задачи; здесь можно
+        указать обычную цену (необязательно).</p>
+      <label>Заметки
+        <textarea name="notes" rows="3" maxlength="1000"
+                  placeholder="Контакт, где приходят задачи, условия, дни выплат…">${esc(j.notes || '')}</textarea>
+      </label>
+      ${insight ? `<p class="muted small insight">${insight}</p>` : ''}
+      <p class="field-error" data-job-error="${j.id}" role="alert"></p>
+      <div class="row">
+        <button type="submit" class="btn small primary">Сохранить</button>
+        <button type="button" class="btn small ghost" data-cancel-job-edit="1">Отмена</button>
+      </div>
+      <p class="muted small">Оплату видите только вы: в панель метрик она не попадает.</p>
+    </form>
+  </li>`;
+}
+
+function startEditJob(id) {
+  editingJobId = editingJobId === id ? null : id;
+  pendingDelete = null;
+  render();
+  const field = document.querySelector(`[data-job-form="${id}"] input[name="name"]`);
+  if (field) field.focus();
+}
+
+async function saveJob(id, form) {
+  const job = jobById(id);
+  const key = `job:${id}`;
+  if (!job || busy.has(key)) return;
+  const f = form.elements;
+  const errEl = form.querySelector('[data-job-error]');
+  errEl.textContent = '';
+  const res = validateJob({ name: f.name.value, color: f.color.value, pay_type: f.pay_type.value,
+    pay_amount: f.pay_amount.value, notes: f.notes.value }, id);
+  if (res.error) {
+    errEl.textContent = res.error;
+    if (f[res.field] && f[res.field].focus) f[res.field].focus();
+    logEvent('validation_error', { field: `job_${res.field}`, message: res.error });
+    return;
+  }
+  if (!navigator.onLine) { errEl.textContent = 'Нет интернета — изменения не сохранятся. Попробуйте позже.'; return; }
+  busy.add(key);
+  try {
+    let { data, error } = await sb.from('jobs').update(res.row).eq('id', id).select().single();
+    let partial = false;
+    if (error && isMissingColumn(error)) {
+      // В базе ещё нет колонок для оплаты и заметок — сохраняем хотя бы название и цвет.
+      ({ data, error } = await sb.from('jobs').update({ name: res.row.name, color: res.row.color })
+        .eq('id', id).select().single());
+      partial = true;
+    }
+    if (error && error.code === '23514' && res.row.pay_type === 'project') {
+      // старое ограничение в базе знает только «оклад» и «ставку»
+      errEl.textContent = 'Вариант «за результат» заработает после обновления базы: выполните в Supabase блок «1б» из schema.sql.';
+      return;
+    }
+    if (error) throw error;
+    jobs = jobs.map((j) => (j.id === id ? data : j));
+    editingJobId = null;
+    // сумму в событие не пишем: зарплата — личное, в аналитике ей не место
+    logEvent('job_updated', { job_id: id, has_pay: !!res.row.pay_type, has_notes: !!res.row.notes, partial },
+      !!job.is_demo);
+    render();
+    if (partial) toast('Название и цвет сохранены. Оплата и заметки — после обновления базы (SQL в README).', 'err');
+    else toast('Работа сохранена', 'ok');
+  } catch (error) {
+    errEl.textContent = 'Не удалось сохранить. Проверьте связь и попробуйте снова.';
+    logEvent('save_failed', { what: 'job_update', message: String(error.message || error) });
+  } finally {
+    busy.delete(key);
+  }
+}
+
 /* ============================ 5. Работы ============================ */
 
 function renderJobs() {
@@ -351,13 +586,22 @@ function renderJobs() {
     list.innerHTML = jobs.map((j) => {
       const count = tasks.filter((t) => t.job_id === j.id).length;
       const confirming = pendingDelete === `job:${j.id}`;
-      return `<li>
+      const active = jobFilter === j.id;
+      const pay = payText(j);
+      return `<li class="job ${active ? 'active' : ''}">
         <span class="dot" style="background:${esc(j.color)}"></span>
-        <span class="name">${esc(j.name)}${j.is_demo ? ' <span class="tag demo">демо</span>' : ''}</span>
-        <span class="muted small">${count} ${plural(count, 'задача', 'задачи', 'задач')}</span>
-        <button class="btn small ghost danger" data-del-job="${j.id}" title="Удалить работу"
+        <button type="button" class="job-main" data-filter-job="${j.id}" aria-pressed="${active}"
+                title="${active ? 'Показать все работы' : 'Показать на неделе только эту работу'}">
+          <span class="name">${esc(j.name)}${j.is_demo ? ' <span class="tag demo">демо</span>' : ''}</span>
+          <span class="job-sub">${count} ${plural(count, 'задача', 'задачи', 'задач')} · ${fmtHours(weekHoursOfJob(j.id))} на неделе${pay ? ` · <span class="nw">${esc(pay)}</span>` : ''}</span>
+          ${j.notes ? `<span class="job-notes">${esc(j.notes)}</span>` : ''}
+        </button>
+        <button class="btn small ghost icon" data-edit-job="${j.id}" title="Карточка работы: название, цвет, оплата, заметки"
+                aria-label="Изменить работу ${esc(j.name)}" aria-expanded="${editingJobId === j.id}">✎</button>
+        <button class="btn small ghost danger icon" data-del-job="${j.id}" title="Удалить работу"
                 aria-label="Удалить работу ${esc(j.name)}">✕</button>
       </li>
+      ${editingJobId === j.id ? jobEditor(j) : ''}
       ${confirming ? `<li class="confirm">
         Удалить работу «${esc(j.name)}»? Вместе с ней удалятся её задачи (${count}).
         <div class="row">
@@ -367,12 +611,29 @@ function renderJobs() {
     }).join('');
   }
 
+  const money = monthMoney();
+  const box = $('moneyTotal');
+  box.classList.toggle('hidden', !money);
+  if (money) {
+    const parts = [];
+    if (money.fixed) parts.push(`оклады ${fmtMoney(money.fixed)}`);
+    if (money.hourly) parts.push(`почасовая ${fmtMoney(money.hourly)}`);
+    if (money.hasProject) {
+      parts.push(money.project ? `за результат ${fmtMoney(money.project)}${money.projectDone
+        ? ` (сделано на ${fmtMoney(money.projectDone)})` : ''}` : 'за результат — пока нет задач с суммой');
+    }
+    box.innerHTML = `<b>Доход в ${MONTHS_IN[new Date().getMonth()]} ≈ ${fmtMoney(money.total)}</b>
+      ${parts.length > 1 || money.hourly || money.hasProject ? `<span class="muted small"
+        title="Почасовая — ставка × часы задач месяца. За результат — суммы задач со сроком сдачи в этом месяце.">${parts.join(' + ')}</span>` : ''}`;
+  } else box.innerHTML = '';
+
   const keep = select.value;
   select.innerHTML = jobs.length
     ? jobs.map((j) => `<option value="${j.id}">${esc(j.name)}${j.is_demo ? ' (демо)' : ''}</option>`).join('')
     : '<option value="">— сначала добавьте работу —</option>';
   if (keep && jobs.some((j) => j.id === keep)) select.value = keep;
   fillHours();
+  syncPriceField();
 }
 
 async function addJob(event) {
@@ -448,6 +709,7 @@ function readTaskForm() {
     deadline: $('taskDeadline').value,
     plan_date: $('taskPlan').value,
     hours: $('taskHours').value,
+    price: $('taskPrice').value,
   };
 }
 
@@ -461,6 +723,10 @@ function validateTask(form) {
   }
   if (!title) {
     showError('taskError', 'Напишите, что нужно сделать.', $('taskTitle'), 'task_title');
+    return null;
+  }
+  if (title.length > 120) {
+    showError('taskError', `Название длиннее 120 символов (${title.length}) — сократите его.`, $('taskTitle'), 'task_title_long');
     return null;
   }
   if (!form.job_id) {
@@ -490,13 +756,52 @@ function validateTask(form) {
     showError('taskError', 'В сутках 24 часа — укажите значение не больше 24.', $('taskHours'), 'hours_too_big');
     return null;
   }
-  return {
+  const row = {
     title,
     job_id: form.job_id,
     deadline: form.deadline,
     plan_date: form.plan_date,
     hours: Math.round(hours * 10) / 10,
   };
+  // сумма — только у работ «за результат»; у остальных поле price в запрос не попадает вовсе
+  if (isProjectJob(jobById(form.job_id))) {
+    const raw = String(form.price == null ? '' : form.price).replace(/\s/g, '').replace(',', '.');
+    const price = Number(raw);
+    if (raw && (!Number.isFinite(price) || price < 0 || price > 100000000)) {
+      showError('taskError', 'Оплата за задачу — число от 0 до 100 000 000 (или оставьте поле пустым).',
+        $('taskPrice'), 'task_price');
+      return null;
+    }
+    row.price = raw ? Math.round(price * 100) / 100 : null;
+  }
+  return row;
+}
+
+/** Поле «Оплата за задачу» видно, только если выбрана работа «за результат». */
+function syncPriceField() {
+  const job = jobById($('taskJob').value);
+  const on = isProjectJob(job);
+  $('priceBox').classList.toggle('hidden', !on);
+  const usual = on && Number(job.pay_amount) > 0 ? Number(job.pay_amount) : 0;
+  $('priceChips').innerHTML = usual
+    ? `<button type="button" class="chip ${Number($('taskPrice').value) === usual ? 'on' : ''}" data-price="${usual}">обычная цена ${fmtMoney(usual)}</button>`
+    : '';
+}
+
+function pickPrice(value) {
+  $('taskPrice').value = value;
+  quickPicks += 1;
+  syncPriceField();
+}
+
+/** В базе ещё нет колонки price (не выполнен блок «1б») — сохраняем задачу без суммы, но сохраняем. */
+async function withoutPriceIfMissing(run, row) {
+  let res = await run(row);
+  if (res.error && 'price' in row && isMissingColumn(res.error)) {
+    const { price, ...rest } = row;
+    res = { ...(await run(rest)), priceLost: true };
+  }
+  return res;
 }
 
 function resetTaskForm() {
@@ -638,25 +943,228 @@ function addOnDay(dayIso) {
   $('taskTitle').focus({ preventScroll: true });
 }
 
+/* ---------- Ввод задачи одной строкой (без ИИ, обычный разбор) ---------- */
+
+const WD_FORMS = [
+  ['пн', 'понедельник', 'понедельника', 'понедельнику'],
+  ['вт', 'вторник', 'вторника', 'вторнику'],
+  ['ср', 'среда', 'среду', 'среды', 'среде'],
+  ['чт', 'четверг', 'четверга', 'четвергу'],
+  ['пт', 'пятница', 'пятницу', 'пятницы', 'пятнице'],
+  ['сб', 'суббота', 'субботу', 'субботы', 'субботе'],
+  ['вс', 'воскресенье', 'воскресенья', 'воскресенью'],
+];
+const MONTH_KEYS = ['янв', 'фев', 'мар', 'апр', 'ма', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+const MONTH_ALT = 'январ[яь]|феврал[яь]|марта?|апрел[яь]|ма[йя]|июн[яь]|июл[яь]|августа?|сентябр[яь]|'
+  + 'октябр[яь]|ноябр[яь]|декабр[яь]|янв|фев|мар|апр|июн|июл|авг|сент?|окт|ноя|дек';
+const WD_ALT = WD_FORMS.flat().sort((a, b) => b.length - a.length).join('|');
+// [до|к|срок] или [в|на] + дата. Слово «до…» внутри «доклад» не ловится: после предлога нужен пробел и дата.
+const DATE_RE = new RegExp(`(^|\\s)(?:(до|к|ко|срок|дедлайн)\\s+|(в|во|на)\\s+)?`
+  + `(сегодня|послезавтра|завтра|${WD_ALT}|\\d{1,2}[./]\\d{1,2}(?:[./]\\d{2,4})?|\\d{1,2}\\s+(?:${MONTH_ALT})\\.?)`
+  + '(?=$|[\\s.,!?;:])', 'gi');
+const HOURS_RE = /(^|\s)(?:на\s+)?(\d+(?:[.,]\d+)?)\s*(?:ч|час|часа|часов|h)\.?(?=$|[\s,!?;:])/i;
+const MIN_RE = /(^|\s)(?:на\s+)?(\d+)\s*(?:мин|минут|минуты|минуту)\.?(?=$|[\s,!?;:])/i;
+const HALF_RE = /(^|\s)(?:на\s+)?полчаса(?=$|[\s.,!?;:])/i;
+// сумма: «5000₽», «5 000 р», «5000 руб», «5к», «1,5к», «5 тыс»
+const PRICE_RE = /(^|\s)(\d{1,3}(?:[ \u00a0]\d{3})+|\d+)(?:[.,](\d{1,2}))?(?:\s*(?:₽|р|руб|рублей|рубля)\.?|(к|k)|\s*(тыс(?:яч)?)\.?)(?=$|[\s,!?;:])/i;
+
+function monthIndex(word) {
+  const w = word.toLowerCase();
+  for (let i = 0; i < MONTH_KEYS.length; i++) {
+    if (i === 4) { if (/^ма[йя]$/.test(w)) return 4; continue; }
+    if (w.startsWith(MONTH_KEYS[i])) return i;
+  }
+  return -1;
+}
+
+/** «завтра», «пятницу», «12.12», «5 января» → "ГГГГ-ММ-ДД" (или null, если такой даты нет). */
+function resolveDateWord(word, now = new Date()) {
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const w = String(word).toLowerCase().replace(/\.$/, '').replace(/\s+/g, ' ');
+  if (w === 'сегодня') return iso(today);
+  if (w === 'завтра') return iso(addDays(today, 1));
+  if (w === 'послезавтра') return iso(addDays(today, 2));
+  const wdIdx = WD_FORMS.findIndex((forms) => forms.includes(w));
+  if (wdIdx >= 0) return iso(addDays(today, (wdIdx - (today.getDay() + 6) % 7 + 7) % 7));   // ближайший, сегодня — если совпал
+  let day; let month; let year = null;
+  let m = w.match(/^(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?$/);
+  if (m) {
+    day = Number(m[1]); month = Number(m[2]) - 1;
+    if (m[3]) year = m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3]);
+  } else {
+    m = w.match(/^(\d{1,2}) (\S+)$/);
+    if (!m) return null;
+    day = Number(m[1]); month = monthIndex(m[2]);
+    if (month < 0) return null;
+  }
+  let d = new Date(year === null ? today.getFullYear() : year, month, day);
+  if (d.getMonth() !== month || d.getDate() !== day) return null;          // 31.02 и т. п.
+  if (year === null && d < today) d = new Date(today.getFullYear() + 1, month, day);   // «до 05.01» в декабре — январь
+  return iso(d);
+}
+
+/** Найти работу по «#…»: сначала полное название (можно из нескольких слов), потом по началу слова. */
+function matchJobTag(text, jobsList) {
+  const i = text.indexOf('#');
+  if (i < 0) return null;
+  const after = text.slice(i + 1).toLowerCase().replace(/_/g, ' ');
+  const norm = (s) => String(s).toLowerCase().replace(/^демо:\s*/, '').replace(/[_\s]+/g, ' ').trim();
+  let best = null;
+  jobsList.forEach((j) => {
+    [j.name, j.name.replace(/^демо:\s*/i, '')].forEach((variant) => {
+      const v = variant.toLowerCase();
+      if (v && after.startsWith(v) && /^($|[\s.,!?;:])/.test(after.slice(v.length))
+          && (!best || v.length > best.len)) best = { job: j, len: v.length };
+    });
+  });
+  if (best) return { job: best.job, problem: null, start: i, end: i + 1 + best.len, tag: text.slice(i + 1, i + 1 + best.len) };
+  const word = (text.slice(i + 1).match(/^[^\s#.,!?;:]+/) || [''])[0];
+  if (!word) return { job: null, problem: 'not_found', start: i, end: i + 1, tag: '' };
+  const w = norm(word);
+  const starts = jobsList.filter((j) => norm(j.name).startsWith(w));
+  const found = starts.length ? starts : jobsList.filter((j) => norm(j.name).includes(w));
+  return { job: found.length === 1 ? found[0] : null,
+    problem: found.length === 1 ? null : (found.length ? 'ambiguous' : 'not_found'),
+    start: i, end: i + 1 + word.length, tag: word };
+}
+
+/**
+ * Разбор строки вида «Отчёт для клиента до пт 3ч #Клиент А».
+ *  «до/к/срок + дата» — срок сдачи; «в/на + дата» или просто дата — день работы;
+ *  «3ч», «2,5 часа», «30 мин», «полчаса» — часы; «#название» — работа; остальное — название задачи.
+ * Чего нет в строке — подставляется: работа из формы, срок = день работы (или наоборот), сегодня.
+ */
+function parseQuickLine(text, now = new Date(), jobsList = jobs, fallbackJobId = '') {
+  let rest = ` ${String(text || '')} `;
+  const out = { deadline: null, plan: null, hours: null, price: null, jobId: null, jobTag: null, jobProblem: null };
+
+  const tag = matchJobTag(rest, jobsList);
+  if (tag) {
+    out.jobTag = tag.tag;
+    if (tag.job) out.jobId = tag.job.id; else out.jobProblem = tag.problem;
+    rest = `${rest.slice(0, tag.start)} ${rest.slice(tag.end)}`;
+  }
+
+  let m = rest.match(HOURS_RE);
+  if (m) out.hours = Number(m[2].replace(',', '.'));
+  else if ((m = rest.match(MIN_RE))) out.hours = Math.max(0.1, Math.round((Number(m[2]) / 60) * 10) / 10);
+  else if ((m = rest.match(HALF_RE))) out.hours = 0.5;
+  if (m) rest = rest.replace(m[0], `${m[1]} `);
+
+  const pm = rest.match(PRICE_RE);
+  if (pm) {
+    const value = Number(`${pm[2].replace(/[ \u00a0]/g, '')}.${pm[3] || 0}`) * (pm[4] || pm[5] ? 1000 : 1);
+    out.price = Math.round(value * 100) / 100;
+    rest = rest.replace(pm[0], `${pm[1]} `);
+  }
+
+  rest = rest.replace(DATE_RE, (all, lead, dlWord, planWord, core) => {
+    const date = resolveDateWord(core, now);
+    if (!date) return all;
+    if (dlWord) { if (out.deadline) return all; out.deadline = date; return `${lead} `; }
+    if (out.plan) return all;
+    out.plan = date;
+    return `${lead} `;
+  });
+
+  out.title = rest.replace(/\s+/g, ' ').trim().replace(/^[-–—,.:;\s]+|[-–—,:;\s]+$/g, '');
+  out.recognized = { deadline: !!out.deadline, plan: !!out.plan, hours: out.hours !== null, job: !!out.jobId,
+    price: out.price !== null };
+  if (!out.jobId && !out.jobProblem && fallbackJobId) out.jobId = fallbackJobId;
+  const todayIso = iso(now);
+  if (out.deadline && !out.plan) out.plan = out.deadline < todayIso ? out.deadline : todayIso;
+  if (out.plan && !out.deadline) out.deadline = out.plan;
+  if (!out.plan) { out.plan = todayIso; out.deadline = todayIso; }
+  return out;
+}
+
+const QUICK_HINT = 'Например: <i>Отчёт до пт 3ч #Клиент</i>. Срок — «до пт», «до 12.12»; '
+  + 'день работы — «в чт», «завтра»; часы — «3ч», «30 мин»; работа — «#название»; '
+  + 'сумма для работ «за результат» — «5000₽», «5к».';
+
+/** Под строкой — что получится, ещё до Enter. */
+function renderQuickPreview() {
+  const el = $('quickPreview');
+  const text = $('quickLine').value;
+  if (!text.trim()) { el.innerHTML = QUICK_HINT; return; }
+  const r = parseQuickLine(text, new Date(), jobs, $('taskJob').value);
+  const job = jobById(r.jobId);
+  const dflt = ' <span class="muted">(по умолчанию)</span>';
+  let jobPart;
+  if (r.jobProblem) {
+    jobPart = `<span class="warn">работа «#${esc(r.jobTag)}» ${r.jobProblem === 'ambiguous' ? 'подходит к нескольким — уточните' : 'не найдена'}</span>`;
+  } else jobPart = job ? `${esc(job.name)}${r.recognized.job ? '' : dflt}` : '<span class="warn">сначала добавьте работу</span>';
+  const parts = [
+    r.title ? `«${esc(r.title)}»` : '<span class="warn">нет названия</span>',
+    jobPart,
+    `срок ${shortDate(r.deadline)}${r.recognized.deadline ? '' : dflt}`,
+    `делаю ${shortDate(r.plan)}${r.recognized.plan ? '' : dflt}`,
+    r.hours !== null ? fmtHours(r.hours) : `${fmtHours(defaultHours(r.jobId))}${dflt}`,
+  ];
+  if (r.price !== null) {
+    parts.push(isProjectJob(job) ? fmtMoney(r.price)
+      : `<span class="warn">${fmtMoney(r.price)} не учтётся: у этой работы оплата не «за результат»</span>`);
+  }
+  el.innerHTML = `Получится: ${parts.join(' · ')}. <b>Enter</b> — добавить.`;
+}
+
+/** Enter в строке: разбираем, заполняем форму и сохраняем. Не вышло — всё остаётся в форме с ошибкой. */
+async function submitQuick(event) {
+  event.preventDefault();
+  const text = $('quickLine').value;
+  if (!text.trim()) { $('quickLine').focus(); return false; }
+  const r = parseQuickLine(text, new Date(), jobs, $('taskJob').value);
+  if (editingId) resetTaskForm();
+  clearErrors($('taskForm'), 'taskError');
+  $('taskTitle').value = r.title;
+  if (r.jobId) $('taskJob').value = r.jobId;
+  $('taskDeadline').value = r.deadline;
+  $('taskPlan').value = r.plan;
+  $('taskHours').value = String(r.hours !== null ? r.hours : defaultHours(r.jobId));
+  $('taskPrice').value = r.price !== null ? String(r.price) : '';
+  syncPriceField();
+  autoHours = r.hours !== null ? null : Number($('taskHours').value);
+  syncPlanMax();
+  syncChips();
+  entrySource = 'quick_line';
+  quickPicks = 0;
+  if (r.jobProblem) {
+    showError('taskError', r.jobProblem === 'ambiguous'
+      ? `«#${r.jobTag}» подходит к нескольким работам — выберите нужную в «От какой работы» и нажмите «Добавить задачу».`
+      : `Работы «#${r.jobTag}» нет — выберите её в «От какой работы» и нажмите «Добавить задачу».`,
+    $('taskJob'), 'quick_job');
+    return false;
+  }
+  const ok = await submitTask({ preventDefault() {} });
+  if (ok) {
+    $('quickLine').value = '';
+    renderQuickPreview();
+    if (window.matchMedia && window.matchMedia('(min-width: 901px)').matches) $('quickLine').focus();
+  }
+  return ok;
+}
+
 /** После сохранения курсор снова в «Что сделать» — удобно добавлять задачи подряд.
     На телефоне не делаем: всплывёт клавиатура и закроет неделю. */
 function focusTitle() {
   if (window.matchMedia && window.matchMedia('(min-width: 901px)').matches) $('taskTitle').focus();
 }
 
+const PRICE_LOST = 'Задача сохранена, а сумма — нет: выполните в Supabase блок «1б» из schema.sql.';
+
 async function submitTask(event) {
   event.preventDefault();
   const btn = $('taskSubmit');
-  if (btn.disabled) return;                      // идёт сохранение — второй клик игнорируем
+  if (btn.disabled) return false;                // идёт сохранение — второй клик игнорируем
   clearErrors($('taskForm'), 'taskError');
 
   const row = validateTask(readTaskForm());
-  if (!row) return;                              // форма НЕ очищается
+  if (!row) return false;                        // форма НЕ очищается
 
   if (!navigator.onLine) {
     showError('taskError', 'Нет интернета — задача не сохранится. Текст сохранён в форме, попробуйте позже.',
       null, 'offline');
-    return;
+    return false;
   }
 
   btn.disabled = true;                           // защита от двойного нажатия №1
@@ -665,11 +1173,12 @@ async function submitTask(event) {
 
   try {
     if (editingId) {
-      const { data, error } = await sb.from('tasks').update(row).eq('id', editingId).select().single();
+      const { data, error, priceLost } = await withoutPriceIfMissing(
+        (r) => sb.from('tasks').update(r).eq('id', editingId).select().single(), row);
       if (error) throw error;
       tasks = tasks.map((t) => (t.id === data.id ? data : t));
       logEvent('task_updated', { task_id: data.id }, !!data.is_demo);
-      toast('Задача обновлена', 'ok');
+      toast(priceLost ? PRICE_LOST : 'Задача обновлена', priceLost ? 'err' : 'ok');
     } else {
       // Защита от повтора №2. id запроса привязан к содержимому формы и живёт до успеха.
       // Если ответ потерялся (задача в базе уже есть, а мы увидели ошибку сети)
@@ -677,31 +1186,35 @@ async function submitTask(event) {
       // Раньше id был новым на каждое нажатие, и такой повтор создавал вторую задачу.
       const key = JSON.stringify(row);
       if (!pendingRequest || pendingRequest.key !== key) pendingRequest = { key, id: newRequestId() };
-      const { data, error } = await sb.from('tasks')
-        .insert({ ...row, user_id: user.id, client_request_id: pendingRequest.id })
-        .select().single();
+      const { data, error, priceLost } = await withoutPriceIfMissing((r) => sb.from('tasks')
+        .insert({ ...r, user_id: user.id, client_request_id: pendingRequest.id })
+        .select().single(), row);
       if (error) {
         if (error.code === '23505' || String(error.message).includes('client_request_id')) {
           toast('Эта задача уже сохранена — повтор не создал дубль', 'ok');
           weekStart = mondayOf(fromIso(row.plan_date));
           resetTaskForm();
           await loadAll();
-          return;
+          return true;
         }
         throw error;
       }
       tasks.push(data);
       rememberHours(row.job_id, row.hours);
-      logEvent('task_created', { task_id: data.id, hours: row.hours, source: entrySource, quick_picks: quickPicks });
-      toast('Задача сохранена', 'ok');
+      // сумму не пишем, только «есть ли она»: деньги — личное
+      logEvent('task_created', { task_id: data.id, hours: row.hours, source: entrySource, quick_picks: quickPicks,
+        has_price: Number(row.price) > 0 });
+      toast(priceLost ? PRICE_LOST : 'Задача сохранена', priceLost ? 'err' : 'ok');
     }
     weekStart = mondayOf(fromIso(row.plan_date));   // показываем неделю, куда попала задача
     resetTaskForm();
     focusTitle();
+    return true;
   } catch (error) {
     showError('taskError', 'Не удалось сохранить. Данные остались в форме — попробуйте ещё раз.');
     logEvent('save_failed', { what: wasEditing ? 'task_update' : 'task_create',
       message: String(error.message || error) });
+    return false;
   } finally {
     btn.disabled = false;
     // подпись — по текущему режиму формы: после сохранения правки она снова «Добавить задачу»
@@ -720,9 +1233,11 @@ function startEdit(id) {
   $('taskDeadline').value = task.deadline;
   $('taskPlan').value = task.plan_date;
   $('taskHours').value = task.hours;
+  $('taskPrice').value = task.price != null ? task.price : '';
   autoHours = null;
   syncPlanMax();
   syncChips();
+  syncPriceField();
   $('taskFormTitle').textContent = 'Изменить задачу';
   $('taskSubmit').textContent = 'Сохранить изменения';
   $('taskCancel').classList.remove('hidden');
@@ -753,14 +1268,19 @@ async function toggleDone(id) {
 /** Перенести задачу на другой день (из подсказки при перегрузе или из «Не сделано»). */
 async function moveTask(id, to, reason) {
   const task = tasks.find((t) => t.id === id);
-  if (!task || busy.has(id)) return;
+  if (!task || busy.has(id) || to === task.plan_date) return;
+  // последняя линия защиты: все кнопки и перетаскивание и так предлагают только подходящие дни
+  if (to > task.deadline) { toast('Позже срока сдачи переносить нельзя — сначала поменяйте срок через ✎.', 'err'); return; }
+  if (to < iso(new Date())) { toast('В прошлое переносить нельзя.', 'err'); return; }
   if (!navigator.onLine) { toast('Нет интернета — перенести не получится.', 'err'); return; }
+  const from = task.plan_date;                  // запоминаем до запроса: объект задачи потом заменится
   busy.add(id);
   try {
     const { data, error } = await sb.from('tasks').update({ plan_date: to }).eq('id', id).select().single();
     if (error) throw error;
     tasks = tasks.map((t) => (t.id === id ? data : t));
-    logEvent('task_moved', { task_id: id, from: task.plan_date, to, reason }, !!task.is_demo);
+    movePickId = null;
+    logEvent('task_moved', { task_id: id, from, to, reason }, !!task.is_demo);
     toast(`Задача «${task.title}» перенесена на ${humanDate(to)}`, 'ok');
     render();
   } catch (error) {
@@ -879,6 +1399,46 @@ function betterMove(a, b) {
   return a.to < b.to;
 }
 
+/** Можно ли перенести задачу на этот день: не в прошлое, не позже срока и не туда же. */
+function canDropOn(id, dayIso, todayIso = iso(new Date())) {
+  const t = tasks.find((x) => x.id === id);
+  return !!t && dayIso !== t.plan_date && dayIso >= todayIso && dayIso <= t.deadline;
+}
+
+/** «Перенести на…»: 7 дней начиная с сегодня (или с начала показанной недели, если она впереди). */
+function movePicker(t, todayIso = iso(new Date())) {
+  const start = fromIso(maxIso(todayIso, iso(weekStart)));
+  const days = Array.from({ length: 7 }, (_, i) => iso(addDays(start, i)));
+  const okDays = days.filter((d) => canDropOn(t.id, d, todayIso));
+  return `<div class="picker" role="group" aria-label="Перенести на другой день">
+    <div class="picker-title">Перенести на:</div>
+    <div class="picker-days">${days.map((d) => {
+      const load = loadOfDay(d);
+      const label = `${shortDate(d)}<span class="muted"> · ${load ? fmtHours(load) : 'свободно'}</span>`;
+      if (okDays.includes(d)) return `<button class="chip" data-move="${t.id}" data-to="${d}" data-reason="picker">${label}</button>`;
+      const why = d === t.plan_date ? 'задача уже в этом дне' : 'позже срока сдачи';
+      return `<button class="chip" disabled title="${why}">${label}</button>`;
+    }).join('')}</div>
+    ${okDays.length ? '' : '<p class="small">Подходящих дней нет: срок сдачи раньше. Поменяйте срок через ✎.</p>'}
+    <button class="btn small ghost" data-cancel-pick="1">Отмена</button>
+  </div>`;
+}
+
+/* Перетаскивание мышью: подсвечиваем дни, куда можно, и гасим те, куда нельзя. */
+function startDrag(id) {
+  dragId = id;
+  document.querySelectorAll('.day[data-day]').forEach((d) => {
+    const ok = canDropOn(id, d.dataset.day);
+    d.classList.toggle('drop-ok', ok);
+    d.classList.toggle('drop-no', !ok);
+  });
+}
+
+function endDrag() {
+  dragId = null;
+  document.querySelectorAll('.day[data-day]').forEach((d) => d.classList.remove('drop-ok', 'drop-no', 'drop-hover'));
+}
+
 /** Невыполненные задачи с прошедших дней — их легко потерять, листая неделю вперёд. */
 function overdueTasks(todayIso = iso(new Date())) {
   return tasks
@@ -892,10 +1452,13 @@ function taskItem(t, dayIso) {
   const job = jobById(t.job_id);
   const title = esc(t.title);
   const dueHere = t.deadline === dayIso;
+  const priced = isProjectJob(job) && Number(t.price) > 0;
   const tagsHtml = (dueHere ? '<span class="tag deadline" title="Срок сдачи — в этот день">день сдачи</span>' : '')
+    + (priced ? `<span class="tag money" title="Оплата за задачу и сколько выходит за час работы">${fmtMoney(t.price)}`
+      + ` · ${fmtMoney(Number(t.price) / Number(t.hours))}/ч</span>` : '')
     + (t.is_demo ? '<span class="tag demo">демо</span>' : '');
   return `<li class="task ${t.done ? 'done' : ''} ${editingId === t.id ? 'editing' : ''}"
-              style="border-left-color:${esc(jobColor(job))}">
+              draggable="true" data-task="${t.id}" style="border-left-color:${esc(jobColor(job))}">
     <div class="task-title">${title}</div>
     <div class="task-job">${esc(jobName(job))}</div>
     <div class="task-meta">${fmtHours(t.hours)} · срок ${shortDate(t.deadline)}</div>
@@ -904,11 +1467,14 @@ function taskItem(t, dayIso) {
       <button class="btn small icon ${t.done ? '' : 'ok'}" data-done="${t.id}"
               title="${t.done ? 'Вернуть в работу' : 'Отметить выполненной'}"
               aria-label="${t.done ? 'Вернуть в работу' : 'Отметить выполненной'}: ${title}">${t.done ? '↺' : '✓'}<span class="lbl"> ${t.done ? 'Вернуть' : 'Выполнено'}</span></button>
-      <button class="btn small ghost icon" data-edit="${t.id}" title="Изменить или перенести"
+      <button class="btn small ghost icon move-btn" data-move-pick="${t.id}" title="Перенести на другой день"
+              aria-label="Перенести на другой день: ${title}" aria-expanded="${movePickId === t.id}">⇄<span class="lbl"> Перенести</span></button>
+      <button class="btn small ghost icon" data-edit="${t.id}" title="Изменить"
               aria-label="Изменить: ${title}">✎<span class="lbl"> Изменить</span></button>
       <button class="btn small ghost danger icon" data-del="${t.id}" title="Удалить (можно отменить)"
               aria-label="Удалить: ${title}">✕<span class="lbl"> Удалить</span></button>
     </div>
+    ${movePickId === t.id ? movePicker(t) : ''}
   </li>`;
 }
 
@@ -929,7 +1495,7 @@ function renderWeek() {
     const conflict = deadlineJobs.length >= 2;
 
     const dayTasks = tasks
-      .filter((t) => t.plan_date === dayIso)
+      .filter((t) => t.plan_date === dayIso && (!jobFilter || t.job_id === jobFilter))
       .sort((a, b) => Number(a.done) - Number(b.done) || a.deadline.localeCompare(b.deadline));
 
     const tags = [
@@ -937,11 +1503,22 @@ function renderWeek() {
       conflict ? `<span class="tag conflict" title="В этот день сдавать работу ${deadlineJobs.length} разным работодателям">конфликт дедлайнов</span>` : '',
     ].join('');
 
-    // полоска загрузки дня: сколько из DAY_LIMIT часов уже занято
-    const loadBar = hours
-      ? `<div class="load ${overload ? 'over' : ''}" title="${fmtHours(hours)} из ${DAY_LIMIT} ч">
-           <span style="width:${Math.min(100, Math.round((hours / DAY_LIMIT) * 100))}%"></span></div>`
-      : '';
+    // Полоска загрузки дня, поделённая по цветам работ: видно не только «9,5 ч», но и чьи это часы.
+    // Шкала — DAY_LIMIT, а при перегрузе — весь день; красная черта отмечает границу DAY_LIMIT.
+    let loadBar = '';
+    if (hours) {
+      const scale = Math.max(hours, DAY_LIMIT);
+      const byJob = new Map();
+      tasks.filter((t) => t.plan_date === dayIso && !t.done)
+        .forEach((t) => byJob.set(t.job_id, (byJob.get(t.job_id) || 0) + Number(t.hours)));
+      const segments = [...byJob].map(([jobId, h]) => {
+        const job = jobById(jobId);
+        return `<span style="width:${((h / scale) * 100).toFixed(2)}%;background:${esc(jobColor(job))}"
+                      title="${esc(jobName(job))}: ${fmtHours(h)}"></span>`;
+      }).join('');
+      const limit = overload ? `<i class="limit" style="left:${((DAY_LIMIT / scale) * 100).toFixed(2)}%"></i>` : '';
+      loadBar = `<div class="load ${overload ? 'over' : ''}" title="${fmtHours(hours)} из ${DAY_LIMIT} ч">${segments}${limit}</div>`;
+    }
 
     // При конфликте объясняем, ЧТО сдавать: часть этих задач делается в другие дни,
     // и без списка непонятно, откуда взялась метка.
@@ -968,7 +1545,7 @@ function renderWeek() {
              или отдайте часть работы.</div>`;
     }
 
-    return `<article class="day ${dayIso === todayIso ? 'today' : ''} ${overload ? 'overload' : ''} ${dayIso < todayIso ? 'past' : ''}">
+    return `<article class="day ${dayIso === todayIso ? 'today' : ''} ${overload ? 'overload' : ''} ${dayIso < todayIso ? 'past' : ''}" data-day="${dayIso}">
       ${dayIso >= todayIso ? `<button class="btn ghost day-add" data-add-day="${dayIso}" title="Добавить задачу на этот день"
           aria-label="Добавить задачу на ${WEEKDAYS[i]}, ${humanDate(dayIso)}">+</button>` : ''}
       <div class="day-head">
@@ -978,9 +1555,23 @@ function renderWeek() {
       ${loadBar}
       ${tags ? `<div class="tags">${tags}</div>` : ''}
       ${due}${hint}
-      <ul class="tasks">${dayTasks.map((t) => taskItem(t, dayIso)).join('') || '<li class="empty-day">Задач нет</li>'}</ul>
+      <ul class="tasks">${dayTasks.map((t) => taskItem(t, dayIso)).join('')
+        || `<li class="empty-day">${jobFilter ? 'Задач этой работы нет' : 'Задач нет'}</li>`}</ul>
     </article>`;
   }).join('');
+
+  // плашка фильтра по работе
+  const bar = $('filterBar');
+  const fj = jobFilter ? jobById(jobFilter) : null;
+  bar.classList.toggle('hidden', !fj);
+  if (fj) {
+    const total = days.reduce((s, d) => s + loadOfDay(iso(d)), 0);
+    const mine = weekHoursOfJob(fj.id);
+    bar.innerHTML = `<span class="dot" style="background:${esc(fj.color)}"></span>
+      <span>Показана только «${esc(fj.name)}»: ${fmtHours(mine)} из ${fmtHours(total)} на этой неделе${total ? ` (${Math.round((mine / total) * 100)}%)` : ''}.
+      Метки перегруза и конфликтов считаются по всем работам.</span>
+      <button class="btn small ghost" data-filter-job="${fj.id}">Показать все</button>`;
+  } else bar.innerHTML = '';
 }
 
 /** Блок «Не сделано в прошлые дни» над неделей. Пустой — скрыт. */
@@ -1030,10 +1621,13 @@ function renderSummary() {
 }
 
 function render() {
+  if (jobFilter && !jobById(jobFilter)) jobFilter = null;      // работу удалили — фильтр снимаем
+  if (editingJobId && !jobById(editingJobId)) editingJobId = null;
   renderJobs();
   renderSummary();
   renderBacklog();
   renderWeek();
+  renderQuickPreview();
 }
 
 /* ========================== 8. Демо-данные ========================== */
@@ -1094,6 +1688,17 @@ async function seedDemo() {
     const { error: tasksError } = await sb.from('tasks').insert(demoTasks);
     if (tasksError) throw tasksError;
 
+    // Оплата в демо — отдельным шагом, ошибки не мешают: если в базе ещё нет колонок
+    // (не выполнены блоки 1а/1б), демо всё равно создаётся, просто без денег.
+    const demoPrice = { 'Демо: расшифровать интервью': 3000, 'Демо: разобрать заявки': 2000 };
+    await Promise.all([
+      sb.from('jobs').update({ pay_type: 'month', pay_amount: 60000 }).eq('id', studio.id),
+      sb.from('jobs').update({ pay_type: 'hour', pay_amount: 1500 }).eq('id', client.id),
+      sb.from('jobs').update({ pay_type: 'project', pay_amount: 2500 }).eq('id', extra.id),
+      ...demoTasks.filter((x) => demoPrice[x.title]).map((x) => sb.from('tasks')
+        .update({ price: demoPrice[x.title] }).eq('client_request_id', x.client_request_id)),
+    ]).catch(() => {});
+
     logEvent('demo_seeded', { jobs: 3, tasks: demoTasks.length }, true);
     weekStart = mon;                         // сразу показываем неделю с демо
     await loadAll();
@@ -1140,11 +1745,51 @@ function bindEvents() {
 
   $('jobForm').addEventListener('submit', addJob);
   $('taskForm').addEventListener('submit', submitTask);
+  $('quickForm').addEventListener('submit', submitQuick);
+  $('quickLine').addEventListener('input', renderQuickPreview);
+  $('jobsList').addEventListener('submit', (event) => {
+    const form = event.target.closest('[data-job-form]');
+    if (!form) return;
+    event.preventDefault();
+    saveJob(form.dataset.jobForm, form);
+  });
+
+  // перетаскивание задач между днями (мышью; на телефоне — кнопка «Перенести на…»)
+  const week = $('week');
+  // dragstart слушаем на всём приложении: тащить можно и из блока «Не сделано в прошлые дни»
+  $('appView').addEventListener('dragstart', (event) => {
+    const li = event.target.closest('.task[data-task]');
+    if (!li) return;
+    event.dataTransfer.effectAllowed = 'move';
+    event.dataTransfer.setData('text/plain', li.dataset.task);
+    startDrag(li.dataset.task);
+  });
+  week.addEventListener('dragover', (event) => {
+    const day = event.target.closest('.day[data-day]');
+    if (!day || !dragId || !canDropOn(dragId, day.dataset.day)) return;
+    event.preventDefault();                        // разрешаем бросить сюда
+    event.dataTransfer.dropEffect = 'move';
+    day.classList.add('drop-hover');
+  });
+  week.addEventListener('dragleave', (event) => {
+    const day = event.target.closest('.day[data-day]');
+    if (day && !day.contains(event.relatedTarget)) day.classList.remove('drop-hover');
+  });
+  week.addEventListener('drop', (event) => {
+    const day = event.target.closest('.day[data-day]');
+    const id = dragId;
+    endDrag();
+    if (!day || !id || !canDropOn(id, day.dataset.day)) return;
+    event.preventDefault();
+    moveTask(id, day.dataset.day, 'drag');
+  });
+  $('appView').addEventListener('dragend', endDrag);
   $('taskCancel').addEventListener('click', resetTaskForm);
   $('taskDeadline').addEventListener('change', () => { syncPlanMax(); syncChips(); });
   $('taskPlan').addEventListener('change', syncChips);
   $('taskHours').addEventListener('input', syncChips);
-  $('taskJob').addEventListener('change', fillHours);
+  $('taskJob').addEventListener('change', () => { fillHours(); syncPriceField(); });
+  $('taskPrice').addEventListener('input', syncPriceField);
   $('toast').addEventListener('click', (event) => {
     if (event.target.closest('[data-toast-action]')) runToastAction();
   });
@@ -1163,11 +1808,17 @@ function bindEvents() {
     const d = el.dataset;
     if (d.when) pickDate(d.dateFor, d.when);
     else if (d.hours) pickHours(d.hours);
+    else if (d.price) pickPrice(d.price);
     else if (d.addDay) addOnDay(d.addDay);
     else if (d.done) toggleDone(d.done);
     else if (d.move) moveTask(d.move, d.to, d.reason || 'manual');
     else if (d.edit) startEdit(d.edit);
     else if (d.del) deleteTask(d.del);
+    else if (d.movePick) { movePickId = movePickId === d.movePick ? null : d.movePick; pendingDelete = null; render(); }
+    else if (d.cancelPick) { movePickId = null; render(); }
+    else if (d.filterJob) { jobFilter = jobFilter === d.filterJob ? null : d.filterJob; render(); }
+    else if (d.editJob) startEditJob(d.editJob);
+    else if (d.cancelJobEdit) { editingJobId = null; render(); }
     else if (d.delJob) { pendingDelete = `job:${d.delJob}`; render(); }
     else if (d.delJobYes) deleteJob(d.delJobYes);
     else if (d.cancelDel) { pendingDelete = null; render(); }
@@ -1177,6 +1828,8 @@ function bindEvents() {
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return;
     if (pendingDelete) { pendingDelete = null; render(); }
+    else if (movePickId) { movePickId = null; render(); }
+    else if (editingJobId) { editingJobId = null; render(); }
     else if (editingId) resetTaskForm();
   });
 

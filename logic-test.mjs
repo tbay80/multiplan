@@ -21,6 +21,12 @@ src += `
   getTasks: () => tasks, getEditing: () => editingId,
   quickDate, pickDate, pickHours, fillHours, defaultHours, rememberHours, addOnDay,
   deleteTask, runToastAction,
+  parseQuickLine, resolveDateWord, renderQuickPreview, submitQuick,
+  validateJob, saveJob, isMissingColumn, payText, fmtMoney, monthMoney, effectiveRate, weekHoursOfJob,
+  canDropOn, movePicker, moveTask, taskItem,
+  projectStats, syncPriceField, readTaskForm,
+  setJobFilter: v => { jobFilter = v; }, getJobFilter: () => jobFilter,
+  setEditingJob: v => { editingJobId = v; }, getEditingJob: () => editingJobId,
 };`;
 
 // ------- поддельный DOM -------
@@ -429,6 +435,301 @@ ok('«Отменить» вернул ту же задачу с тем же id',
 ok('записано событие task_restored', db.events.some(e => e.name === 'task_restored'));
 await T.runToastAction();
 ok('повторное нажатие ничего не делает (дубля нет)', db.tasks.length === 1);
+
+console.log('\n=== Ввод задачи одной строкой ===');
+const NOW = new Date(2026, 11, 6);                 // воскресенье, 6 декабря 2026
+const QJ = [{ id: 's', name: 'Студия' }, { id: 'c', name: 'Клиент А' }, { id: 'k', name: 'Клиент Б' },
+            { id: 'd', name: 'Демо: Подработка' }];
+const P = (text, fb = '') => T.parseQuickLine(text, NOW, QJ, fb);
+let q = P('Отчёт до пт 3ч #Студия');
+ok('«Отчёт до пт 3ч #Студия» → срок пт 11.12, делаю сегодня, 3 ч, Студия',
+   q.title === 'Отчёт' && q.deadline === '2026-12-11' && q.plan === '2026-12-06' && q.hours === 3 && q.jobId === 's',
+   JSON.stringify(q));
+q = P('Монтаж в чт до пт 2,5 часа');
+ok('«в чт» — день работы, «до пт» — срок, «2,5 часа» → 2.5',
+   q.title === 'Монтаж' && q.plan === '2026-12-10' && q.deadline === '2026-12-11' && q.hours === 2.5, JSON.stringify(q));
+q = P('Созвон завтра 30 мин');
+ok('«завтра 30 мин» → и делаю, и срок 7.12, 0,5 ч', q.plan === '2026-12-07' && q.deadline === '2026-12-07' && q.hours === 0.5
+   && q.title === 'Созвон', JSON.stringify(q));
+q = P('Доклад к 12.12 на 2 часа');
+ok('«к 12.12 на 2 часа» → срок 12.12, 2 ч, предлог «на» не остался в названии',
+   q.title === 'Доклад' && q.deadline === '2026-12-12' && q.hours === 2, JSON.stringify(q));
+q = P('#Клиент А презентация до 5 января');
+ok('работа из двух слов «#Клиент А», «до 5 января» в декабре → январь следующего года',
+   q.jobId === 'c' && q.deadline === '2027-01-05' && q.title === 'презентация', JSON.stringify(q));
+q = P('правки #клиент', 'c');
+ok('«#клиент» подходит к двум работам → не угадываем, даже если в форме выбрана работа',
+   q.jobId === null && q.jobProblem === 'ambiguous' && q.title === 'правки', JSON.stringify(q));
+q = P('отчёт #Бухгалтерия');
+ok('неизвестная работа → not_found', q.jobId === null && q.jobProblem === 'not_found', JSON.stringify(q));
+ok('«#подработка» находит «Демо: Подработка»', P('смена #подработка').jobId === 'd');
+q = P('Счёт до 31.02');
+ok('несуществующая дата 31.02 остаётся в названии, срок по умолчанию — сегодня',
+   q.title === 'Счёт до 31.02' && q.deadline === '2026-12-06', JSON.stringify(q));
+q = P('Доделать доклад', 'c');
+ok('«до» внутри слов («Доделать», «доклад») — не срок; работа берётся из формы',
+   q.title === 'Доделать доклад' && q.jobId === 'c' && !q.recognized.deadline && !q.recognized.job, JSON.stringify(q));
+ok('«полчаса» → 0,5 ч', P('звонок полчаса').hours === 0.5);
+ok('дни недели: «пн» в воскресенье → завтра, «вс» → сегодня',
+   T.resolveDateWord('пн', NOW) === '2026-12-07' && T.resolveDateWord('вс', NOW) === '2026-12-06');
+ok('формы слова: «пятницу», «к пятнице», «во вторник»',
+   P('а к пятнице').deadline === '2026-12-11' && P('б во вторник').plan === '2026-12-08' && P('в пятницу').plan === '2026-12-11');
+ok('дата с годом 12.12.27', T.resolveDateWord('12.12.27', NOW) === '2027-12-12');
+
+db = { jobs: [{ id: 'j1', name: 'Студия', color: '#000' }, { id: 'j2', name: 'Клиент А', color: '#111' }], tasks: [], events: [] };
+T.setSb(makeSb(db)); T.setUser({ id: 'u1' }); T.setJobs(db.jobs); T.setTasks([]); T.resetTaskForm();
+const quickEl = document.getElementById('quickLine');
+const TODAY = T.iso(new Date()), TOMORROW = T.iso(T.addDays(new Date(), 1));
+quickEl.value = 'Отчёт <img src=x> до завтра 2ч #Клиент';
+T.renderQuickPreview();
+const prev = document.getElementById('quickPreview').innerHTML;
+ok('подсказка под строкой показывает, что получится, и экранирует HTML',
+   prev.includes('Клиент А') && prev.includes('2 ч') && prev.includes('&lt;img') && !prev.includes('<img'), prev);
+ok('Enter в строке сохраняет задачу', await T.submitQuick(ev) === true && db.tasks.length === 1, err());
+const qt = db.tasks[0] || {};
+ok('…с правильными полями', qt.title === 'Отчёт <img src=x>' && qt.job_id === 'j2' && qt.hours === 2
+   && qt.deadline === TOMORROW && qt.plan_date === TODAY, JSON.stringify(qt));
+ok('…строка очищена, в событии source = quick_line', quickEl.value === ''
+   && db.events.some(e => e.name === 'task_created' && e.props.source === 'quick_line'));
+quickEl.value = 'Что-то #Бухгалтерия';
+ok('неизвестная работа → не сохраняем, понятная ошибка, строка не стирается',
+   await T.submitQuick(ev) === false && db.tasks.length === 1 && err().includes('Бухгалтерия') && quickEl.value !== '', err());
+quickEl.value = 'Задача до завтра на послезавтра';
+ok('день работы позже срока → ошибка из обычной формы, ничего не сохранено',
+   await T.submitQuick(ev) === false && err().includes('позже срока') && db.tasks.length === 1, err());
+document.getElementById('taskTitle').value = 'x'.repeat(121);
+ok('название длиннее 120 символов → ошибка', T.validateTask({ title: 'x'.repeat(121), job_id: 'j1', deadline: TODAY,
+   plan_date: TODAY, hours: '1' }) === null && err().includes('120'), err());
+T.resetTaskForm();
+
+console.log('\n=== Карточка работы и деньги ===');
+const sp = (x) => String(x).replace(/\s/g, ' ');          // ru-RU ставит неразрывный пробел между тысячами
+T.setJobs([{ id: 'a', name: 'Студия', color: '#000' }, { id: 'b', name: 'Клиент', color: '#111' }]);
+ok('пустое название → ошибка', T.validateJob({ name: '  ' }, 'a').field === 'name');
+ok('название как у другой работы (без учёта регистра) → ошибка',
+   (T.validateJob({ name: 'клиент' }, 'a').error || '').includes('уже есть'));
+ok('своё же название — можно', !!T.validateJob({ name: 'Студия' }, 'a').row);
+ok('оклад без суммы → ошибка у поля суммы', T.validateJob({ name: 'Студия', pay_type: 'month', pay_amount: '' }, 'a').field === 'pay_amount');
+ok('сумма «80 000» с пробелом → 80000', T.validateJob({ name: 'С', pay_type: 'month', pay_amount: '80 000' }, 'a').row?.pay_amount === 80000);
+ok('ставка «1500,5» с запятой → 1500.5', T.validateJob({ name: 'С', pay_type: 'hour', pay_amount: '1500,5' }, 'a').row?.pay_amount === 1500.5);
+ok('отрицательная и огромная сумма → ошибка',
+   !!T.validateJob({ name: 'С', pay_type: 'hour', pay_amount: '-5' }, 'a').error
+   && !!T.validateJob({ name: 'С', pay_type: 'month', pay_amount: '1000000000' }, 'a').error);
+const noPay = T.validateJob({ name: 'С', pay_type: '', pay_amount: '500', notes: '  ' }, 'a').row;
+ok('«оплата не указана» → сумма не сохраняется, пустые заметки → null',
+   noPay && noPay.pay_type === null && noPay.pay_amount === null && noPay.notes === null, JSON.stringify(noPay));
+ok('заметки длиннее 1000 символов → ошибка', T.validateJob({ name: 'С', notes: 'я'.repeat(1001) }, 'a').field === 'notes');
+ok('подпись оплаты: «80 000 ₽/мес», «1 500 ₽/ч»',
+   sp(T.payText({ pay_type: 'month', pay_amount: 80000 })) === '80 000 ₽/мес'
+   && sp(T.payText({ pay_type: 'hour', pay_amount: '1500.00' })) === '1 500 ₽/ч');
+
+const ym = T.iso(new Date()).slice(0, 7);
+const nextMonth = T.iso(new Date(new Date().getFullYear(), new Date().getMonth() + 1, 3));
+T.setJobs([
+  { id: 'a', name: 'Студия', color: '#4f7cff', pay_type: 'month', pay_amount: 80000, notes: '<b>Пишет Оля</b>' },
+  { id: 'b', name: 'Клиент', color: '#e2663c', pay_type: 'hour', pay_amount: '1500.00' },
+  { id: 'c', name: 'Без оплаты', color: '#18a06a' },
+]);
+T.setTasks([
+  t({ job_id: 'a', plan_date: `${ym}-01`, deadline: `${ym}-01`, hours: 6 }),
+  t({ job_id: 'a', plan_date: `${ym}-02`, deadline: `${ym}-02`, hours: 4, done: true }),
+  t({ job_id: 'b', plan_date: `${ym}-01`, deadline: `${ym}-01`, hours: 4 }),
+  t({ job_id: 'b', plan_date: `${ym}-02`, deadline: `${ym}-02`, hours: 2, done: true }),
+  t({ job_id: 'b', plan_date: nextMonth, deadline: nextMonth, hours: 10 }),
+]);
+const money = T.monthMoney();
+ok('доход за месяц = оклад 80 000 + 1 500 ₽ × 6 ч задач этого месяца = 89 000',
+   money && money.total === 89000 && money.fixed === 80000 && money.hourly === 9000, JSON.stringify(money));
+ok('по окладу видно, сколько выходит за час: 80 000 ÷ 10 ч = 8 000 ₽/ч', T.effectiveRate({ id: 'a', pay_type: 'month', pay_amount: 80000 }) === 8000);
+T.renderJobs();
+const jobsHtml = document.getElementById('jobsList').innerHTML;
+const moneyEl = document.getElementById('moneyTotal');
+ok('в списке работ видна оплата и заметки (экранированы)', sp(jobsHtml).includes('80 000 ₽/мес')
+   && jobsHtml.includes('&lt;b&gt;Пишет Оля') && !jobsHtml.includes('<b>Пишет'));
+ok('под списком — итог «Доход в … ≈ 89 000 ₽»', !moneyEl._classes.has('hidden') && sp(moneyEl.innerHTML).includes('89 000 ₽'), moneyEl.innerHTML);
+T.setJobs([{ id: 'c', name: 'Без оплаты', color: '#18a06a' }]); T.renderJobs();
+ok('оплата нигде не указана → итог скрыт', T.monthMoney() === null && moneyEl._classes.has('hidden'));
+
+// сохранение карточки
+const jobErrEl = { textContent: '' };
+const jobForm = (v) => ({
+  elements: Object.fromEntries(Object.entries(v).map(([k, val]) => [k, { value: val, focus() {} }])),
+  querySelector: () => jobErrEl,
+});
+db = { jobs: [{ id: 'a', name: 'Студия', color: '#000' }, { id: 'b', name: 'Клиент', color: '#111' }], tasks: [], events: [] };
+T.setSb(makeSb(db)); T.setJobs(db.jobs.map(x => ({ ...x }))); T.setTasks([]); T.setEditingJob('a');
+await T.saveJob('a', jobForm({ name: 'Студия звука', color: '#ff0000', pay_type: 'month', pay_amount: '80000', notes: 'Оля' }));
+ok('карточка сохраняется в базу (название, цвет, оклад, заметки)', db.jobs[0].name === 'Студия звука'
+   && db.jobs[0].pay_amount === 80000 && db.jobs[0].notes === 'Оля' && T.getEditingJob() === null, JSON.stringify(db.jobs[0]));
+const ju = db.events.find(e => e.name === 'job_updated');
+ok('событие job_updated без суммы (зарплата — личное)', ju && ju.props.has_pay === true && !JSON.stringify(ju.props).includes('80000'),
+   JSON.stringify(ju && ju.props));
+jobErrEl.textContent = '';
+await T.saveJob('a', jobForm({ name: 'клиент', color: '#000', pay_type: '', pay_amount: '', notes: '' }));
+ok('повтор названия другой работы → ошибка в карточке, база не тронута',
+   jobErrEl.textContent.includes('уже есть') && db.jobs[0].name === 'Студия звука');
+// база ещё без новых колонок: первое сохранение падает, второе (только название и цвет) проходит
+let calls = 0;
+T.setSb(makeSb(db, (q) => {
+  if (q.table !== 'jobs' || q.op !== 'update') return null;
+  calls++;
+  if ('notes' in q.payload) return { data: null, error: { code: 'PGRST204', message: "Could not find the 'notes' column of 'jobs'" } };
+  return null;
+}));
+T.setEditingJob('b');
+await T.saveJob('b', jobForm({ name: 'Клиент Б', color: '#222222', pay_type: 'hour', pay_amount: '1500', notes: '' }));
+ok('нет колонок в базе → название и цвет всё равно сохранены, человеку сказано про SQL',
+   calls === 2 && db.jobs[1].name === 'Клиент Б' && document.getElementById('toast').innerHTML.includes('SQL'),
+   `${calls} ${JSON.stringify(db.jobs[1])}`);
+ok('распознаём «нет колонки»: PGRST204, 42703 — да, обычная ошибка сети — нет',
+   T.isMissingColumn({ code: 'PGRST204' }) && T.isMissingColumn({ code: '42703' }) && !T.isMissingColumn({ message: 'Failed to fetch' }));
+
+console.log('\n=== Фильтр по работе и полоска дня по цветам ===');
+T.setJobs([{ id: 'studio', name: 'Студия', color: '#4f7cff' }, { id: 'client', name: 'Клиент А', color: '#e2663c' }]);
+T.setTasks([
+  t({ id: 'f1', job_id: 'studio', title: 'монтаж ролика', plan_date: Df(1), deadline: Df(3), hours: 6 }),
+  t({ id: 'f2', job_id: 'client', title: 'отчёт клиенту', plan_date: Df(1), deadline: Df(1), hours: 4 }),
+  t({ id: 'f3', job_id: 'studio', title: 'старое', plan_date: Df(2), deadline: Df(2), hours: 3, done: true }),
+]);
+T.setWeek(monF); T.setJobFilter('studio'); T.renderWeek();
+let fw = document.getElementById('week').innerHTML;
+const fbar = document.getElementById('filterBar');
+ok("фильтр «Студия»: её задачи видны, карточек клиента нет (подсказка о перегрузе по-прежнему про весь день)", fw.includes(`data-task="f1"`) && !fw.includes(`data-task="f2"`) && fw.includes("class=\"hint\""));
+ok('плашка: «6 ч из 10 ч на этой неделе (60%)» и кнопка «Показать все»', !fbar._classes.has('hidden')
+   && fbar.innerHTML.includes('6 ч из 10 ч') && fbar.innerHTML.includes('60%') && fbar.innerHTML.includes('Показать все'), fbar.innerHTML);
+ok('перегруз дня считается по всем работам, даже при фильтре', fw.includes('tag overload'));
+ok('в неделе по работе — только несделанные часы (6 ч, сделанные 3 ч не в счёт)', T.weekHoursOfJob('studio') === 6);
+T.setJobFilter(null); T.renderWeek();
+fw = document.getElementById('week').innerHTML;
+ok('«Показать все» → снова обе работы, плашка скрыта', fw.includes('отчёт клиенту') && fbar._classes.has('hidden'));
+const bar = (fw.match(/<div class="load[^"]*"[^>]*>([\s\S]*?)<\/div>/) || [])[0] || '';
+ok('полоска дня поделена по цветам работ', bar.includes('background:#4f7cff') && bar.includes('background:#e2663c'), bar);
+ok('при перегрузе на полоске есть черта 8 ч (80% от 10 ч)', bar.includes('class="limit"') && bar.includes('left:80.00%'), bar);
+T.setJobFilter('нет-такой'); T.render();
+ok('работу удалили → фильтр снимается сам', T.getJobFilter() === null);
+
+console.log('\n=== Перенос: перетаскивание и «Перенести на…» ===');
+const realToday = T.iso(new Date());
+ok('можно на день до срока', T.canDropOn('f1', Df(2), realToday) && T.canDropOn('f1', Df(3), realToday));
+ok('нельзя в тот же день, позже срока и в прошлое',
+   !T.canDropOn('f1', Df(1), realToday) && !T.canDropOn('f1', Df(4), realToday) && !T.canDropOn('f1', Df(0), Df(1)));
+const pick = T.movePicker(T.getTasks().find(x => x.id === 'f1'));
+ok('«Перенести на…» предлагает только подходящие дни (пн, ср, чт)',
+   (pick.match(/data-move="f1"/g) || []).length === 3 && pick.includes(`data-to="${Df(2)}"`) && pick.includes('data-reason="picker"')
+   && !pick.includes(`data-to="${Df(4)}"`), pick.slice(0, 300));
+ok('…а неподходящие показаны серыми с причиной', pick.includes('задача уже в этом дне') && pick.includes('позже срока сдачи'));
+const late = t({ id: 'old', job_id: 'studio', title: 'просрочка', plan_date: '2020-01-01', deadline: '2020-01-02', hours: 1 });
+ok('срок уже прошёл → «подходящих дней нет», подсказка поменять срок', T.movePicker(late).includes('Подходящих дней нет'));
+ok('у карточки задачи есть перетаскивание и кнопка ⇄',
+   T.taskItem(T.getTasks()[0], Df(1)).includes('draggable="true"') && T.taskItem(T.getTasks()[0], Df(1)).includes('data-move-pick="f1"'));
+db = { jobs: [], tasks: T.getTasks().map(x => ({ ...x })), events: [] };
+T.setSb(makeSb(db));
+await T.moveTask('f1', Df(2), 'drag');
+ok('перетаскивание сохраняет новый день в базе, событие task_moved reason=drag',
+   db.tasks.find(x => x.id === 'f1').plan_date === Df(2)
+   && db.events.some(e => e.name === 'task_moved' && e.props.reason === 'drag'));
+await T.moveTask('f1', Df(5), 'drag');
+ok('позже срока moveTask не переносит даже при прямом вызове', db.tasks.find(x => x.id === 'f1').plan_date === Df(2));
+
+console.log('\n=== Оплата «за результат» (сумма у каждой задачи) ===');
+ok('в карточке работы «за результат» сумма необязательна',
+   T.validateJob({ name: 'Подработка', pay_type: 'project', pay_amount: '' }, 'p').row?.pay_type === 'project'
+   && T.validateJob({ name: 'Подработка', pay_type: 'project', pay_amount: '' }, 'p').row?.pay_amount === null);
+ok('…а если указана — это обычная цена (2 500), и она должна быть > 0',
+   T.validateJob({ name: 'П', pay_type: 'project', pay_amount: '2 500' }, 'p').row?.pay_amount === 2500
+   && T.validateJob({ name: 'П', pay_type: 'project', pay_amount: '-1' }, 'p').field === 'pay_amount');
+ok('подпись: «за результат, обычно 2 500 ₽» / «за результат»',
+   sp(T.payText({ pay_type: 'project', pay_amount: 2500 })) === 'за результат, обычно 2 500 ₽'
+   && T.payText({ pay_type: 'project', pay_amount: null }) === 'за результат');
+const PJ = [{ id: 'm', name: 'Студия', color: '#4f7cff', pay_type: 'month', pay_amount: 80000 },
+            { id: 'p', name: 'Подработка', color: '#18a06a', pay_type: 'project', pay_amount: 2500 },
+            { id: 'h', name: 'Клиент', color: '#e2663c' }];
+T.setJobs(PJ);
+T.setTasks([
+  t({ id: 'pr1', job_id: 'p', title: 'ролик', plan_date: `${ym}-01`, deadline: `${ym}-02`, hours: 2, price: 5000, done: true }),
+  t({ id: 'pr2', job_id: 'p', title: 'обложка', plan_date: `${ym}-01`, deadline: `${ym}-03`, hours: 4, price: '3000.00' }),
+  t({ id: 'pr3', job_id: 'p', title: 'черновик', plan_date: `${ym}-01`, deadline: `${ym}-03`, hours: 3, price: null }),
+  t({ id: 'pr4', job_id: 'p', title: 'в следующем месяце', plan_date: nextMonth, deadline: nextMonth, hours: 1, price: 10000 }),
+]);
+const pm = T.monthMoney();
+ok('доход: оклад 80 000 + за результат 5 000 + 3 000 (задача без суммы и задача следующего месяца не в счёт) = 88 000',
+   pm && pm.total === 88000 && pm.project === 8000 && pm.hasProject, JSON.stringify(pm));
+ok('«сделано на» — только выполненные задачи: 5 000', pm && pm.projectDone === 5000);
+ok('сколько выходит за час: 8 000 ₽ ÷ 6 ч задач с суммой ≈ 1 333 ₽',
+   Math.round(T.effectiveRate(PJ[1])) === 1333, T.effectiveRate(PJ[1]));
+T.renderJobs();
+const mt = sp(document.getElementById('moneyTotal').innerHTML);
+ok('под работами: «за результат 8 000 ₽ (сделано на 5 000 ₽)»', mt.includes('88 000 ₽') && mt.includes('за результат 8 000 ₽')
+   && mt.includes('сделано на 5 000 ₽'), mt);
+const tag = sp(T.taskItem(T.getTasks()[0], `${ym}-01`));
+ok('на карточке задачи — сумма и ₽ в час: «5 000 ₽ · 2 500 ₽/ч»', T.taskItem(T.getTasks()[0], `${ym}-01`).includes('tag money')
+   && tag.includes('5 000 ₽ · 2 500 ₽/ч'), tag);
+ok('у задачи без суммы зелёной метки нет', !T.taskItem(T.getTasks()[2], `${ym}-01`).includes('tag money'));
+T.setTasks([]); T.renderJobs();
+ok('«за результат» без задач с суммой → «пока нет задач с суммой»',
+   document.getElementById('moneyTotal').innerHTML.includes('пока нет задач с суммой') && T.monthMoney().total === 80000);
+
+// форма задачи
+const jobSel = document.getElementById('taskJob'), priceEl = document.getElementById('taskPrice');
+const priceBox = document.getElementById('priceBox');
+jobSel.value = 'p'; priceEl.value = ''; T.syncPriceField();
+ok('выбрали работу «за результат» → поле «Оплата за задачу» видно, есть кнопка «обычная цена 2 500 ₽»',
+   !priceBox._classes.has('hidden') && sp(document.getElementById('priceChips').innerHTML).includes('обычная цена 2 500 ₽'));
+jobSel.value = 'h'; T.syncPriceField();
+ok('другая работа → поле скрыто', priceBox._classes.has('hidden'));
+const base = { title: 'A', deadline: TODAY, plan_date: TODAY, hours: '1' };
+ok('сумма «5 000» → 5000', T.validateTask({ ...base, job_id: 'p', price: '5 000' })?.price === 5000);
+ok('пустая сумма → null (задача сохраняется)', T.validateTask({ ...base, job_id: 'p', price: '' })?.price === null);
+ok('сумма «абв» → ошибка', T.validateTask({ ...base, job_id: 'p', price: 'абв' }) === null && err().includes('Оплата за задачу'), err());
+ok('у работы не «за результат» поля price в запросе нет вовсе (старая база не сломается)',
+   !('price' in T.validateTask({ ...base, job_id: 'h', price: '5000' })));
+
+db = { jobs: PJ.map(x => ({ ...x })), tasks: [], events: [] };
+T.setSb(makeSb(db)); T.setJobs(db.jobs); T.setTasks([]); T.resetTaskForm();
+fill('Смонтировать ролик'); jobSel.value = 'p'; priceEl.value = '5000';
+await T.submitTask(ev);
+const ptask = db.tasks[0] || {};
+const pev = db.events.find(e => e.name === 'task_created');
+ok('задача «за результат» сохраняется с суммой', ptask.price === 5000, JSON.stringify(ptask));
+ok('в событии только «есть сумма», без самой суммы', pev && pev.props.has_price === true && !JSON.stringify(pev.props).includes('5000'),
+   JSON.stringify(pev && pev.props));
+// база без колонки price (не выполнен блок «1б»)
+T.setSb(makeSb(db, (q) => (q.table === 'tasks' && q.payload && 'price' in q.payload
+  ? { data: null, error: { code: 'PGRST204', message: "Could not find the 'price' column of 'tasks'" } } : null)));
+fill('Обложка'); jobSel.value = 'p'; priceEl.value = '3000';
+await T.submitTask(ev);
+ok('нет колонки price → задача всё равно сохранена (без суммы), сказано про блок «1б»',
+   db.tasks.some(x => x.title === 'Обложка' && !('price' in x)) && document.getElementById('toast').innerHTML.includes('1б'),
+   document.getElementById('toast').innerHTML);
+// старое ограничение на pay_type
+T.setSb(makeSb(db, (q) => (q.table === 'jobs' && q.op === 'update' && q.payload.pay_type === 'project'
+  ? { data: null, error: { code: '23514', message: 'violates check constraint "jobs_pay_type_check"' } } : null)));
+jobErrEl.textContent = '';
+await T.saveJob('h', jobForm({ name: 'Клиент', color: '#e2663c', pay_type: 'project', pay_amount: '', notes: '' }));
+ok('база не знает «за результат» → в карточке понятная подсказка про блок «1б»', jobErrEl.textContent.includes('1б'), jobErrEl.textContent);
+
+// одна строка
+const QP = [...QJ, { id: 'pp', name: 'Монтаж', pay_type: 'project' }];
+const PQ = (text) => T.parseQuickLine(text, NOW, QP, '');
+q = PQ('Ролик для блога 5000₽ до пт 3ч #монтаж');
+ok('«5000₽» → сумма 5000, остальное разобрано как обычно', q.price === 5000 && q.hours === 3 && q.deadline === '2026-12-11'
+   && q.jobId === 'pp' && q.title === 'Ролик для блога', JSON.stringify(q));
+ok('«5 000 р», «5000 руб», «1,5к», «5 тыс» → 5000 / 5000 / 1500 / 5000',
+   PQ('а 5 000 р').price === 5000 && PQ('б 5000 руб').price === 5000 && PQ('в 1,5к').price === 1500 && PQ('г 5 тыс').price === 5000);
+ok('«3 раза», «2ч» и даты суммой не считаются',
+   PQ('сделать 3 раза').price === null && PQ('отчёт 2ч').price === null && PQ('до 12.12').price === null);
+db = { jobs: [...PJ.map(x => ({ ...x })), { id: 'h2', name: 'Без оплаты', color: '#000' }], tasks: [], events: [] };
+T.setSb(makeSb(db)); T.setJobs(db.jobs); T.setTasks([]); T.resetTaskForm();
+quickEl.value = 'Ролик 5к завтра 2ч #Подработка';
+T.renderQuickPreview();
+ok('подсказка показывает сумму', sp(document.getElementById('quickPreview').innerHTML).includes('5 000 ₽'));
+ok('Enter → задача «за результат» с суммой 5000', await T.submitQuick(ev) === true && db.tasks[0]?.price === 5000,
+   JSON.stringify(db.tasks[0]));
+quickEl.value = 'Отчёт 5000₽ #Без оплаты';
+T.renderQuickPreview();
+ok('сумма у работы не «за результат» → подсказка честно говорит «не учтётся»',
+   document.getElementById('quickPreview').innerHTML.includes('не учтётся'));
+quickEl.value = ''; T.resetTaskForm();
 
 console.log('\n=== Панель метрик: защита от чужого HTML ===');
 const dsrc = fs.readFileSync(fileURLToPath(new URL('./dashboard.js', import.meta.url)), 'utf8')
