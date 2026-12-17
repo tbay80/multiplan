@@ -1151,6 +1151,47 @@ function focusTitle() {
 }
 
 const PRICE_LOST = 'Задача сохранена, а сумма — нет: выполните в Supabase блок «1б» из schema.sql.';
+async function notifyTelegramOverload(dayIso, hours) {
+  const message = [
+    '⚠️ В Мультиплане обнаружена перегрузка!',
+    `Дата: ${humanDate(dayIso)}`,
+    `Запланировано: ${fmtHours(hours)} при лимите ${DAY_LIMIT} ч.`,
+    'Рекомендуем перенести часть задач на другие дни.'
+  ].join('\n');
+
+  try {
+    const { error } = await sb.functions.invoke('send-telegram', {
+      body: { message }
+    });
+
+    if (error) throw error;
+    console.info('Telegram overload notification sent');
+  } catch (error) {
+    // Ошибка Telegram не должна мешать сохранению задачи.
+    console.error('Telegram notification failed:', error);
+  }
+}
+
+async function notifyTelegramOverload(dayIso, hours) {
+  const message = [
+    '⚠️ В Мультиплане обнаружена перегрузка!',
+    `Дата: ${humanDate(dayIso)}`,
+    `Запланировано: ${fmtHours(hours)} при лимите ${DAY_LIMIT} ч.`,
+    'Рекомендуем перенести часть задач на другие дни.'
+  ].join('\n');
+
+  try {
+    const { error } = await sb.functions.invoke('send-telegram', {
+      body: { message }
+    });
+
+    if (error) throw error;
+    console.info('Telegram overload notification sent');
+  } catch (error) {
+    // Ошибка Telegram не должна мешать сохранению задачи.
+    console.error('Telegram notification failed:', error);
+  }
+}
 
 async function submitTask(event) {
   event.preventDefault();
@@ -1199,7 +1240,15 @@ async function submitTask(event) {
         }
         throw error;
       }
+            const previousLoad = loadOfDay(data.plan_date);
       tasks.push(data);
+
+      const currentLoad = loadOfDay(data.plan_date);
+
+      if (previousLoad <= DAY_LIMIT && currentLoad > DAY_LIMIT) {
+        void notifyTelegramOverload(data.plan_date, currentLoad);
+      }
+
       rememberHours(row.job_id, row.hours);
       // сумму не пишем, только «есть ли она»: деньги — личное
       logEvent('task_created', { task_id: data.id, hours: row.hours, source: entrySource, quick_picks: quickPicks,
